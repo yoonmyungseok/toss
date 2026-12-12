@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, time, timezone
+import html
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
@@ -56,6 +57,11 @@ from app.strategy.risk import (
 from app.strategy.screener import evaluate_candidate
 
 
+def _esc_html(value: Any) -> str:
+    """Escape dynamic text for Telegram HTML parse_mode."""
+    return html.escape(str(value or ""), quote=False)
+
+
 async def _notify_telegram(db: AsyncSession, message: str, context: str) -> bool:
     """Send Telegram alert and log a WARN SystemLog entry when delivery fails."""
     sent = await send_telegram(message)
@@ -104,13 +110,17 @@ class TradingEngine:
         """시장별(KR 09:00 KST / US 09:30 ET) 다음 정규장 개장 시각을 계산합니다."""
         mkt = "US" if str(market).upper() == "US" else "KR"
         tz = ET if mkt == "US" else KST
-        open_t = time(9, 30) if mkt == "US" else time(9, 0)
+        default_open_t = time(9, 30) if mkt == "US" else time(9, 0)
         local_dt = now_dt.astimezone(tz)
         is_holiday = bool((session or {}).get("is_holiday", False))
-        if not is_holiday and local_dt.time() < open_t:
+        session_open_str = (session or {}).get("open_time")
+        same_day_open_t = time.fromisoformat(session_open_str) if isinstance(session_open_str, str) and session_open_str else default_open_t
+        if not is_holiday and local_dt.time() < same_day_open_t:
             target_date = local_dt.date()
+            open_t = same_day_open_t
         else:
             target_date = next_trading_date(mkt, local_dt.date())
+            open_t = default_open_t
         return datetime.combine(target_date, open_t, tzinfo=tz)
 
     async def _inspect_corporate_action_guard(
@@ -194,12 +204,28 @@ class TradingEngine:
 
         if isinstance(broker, PaperBroker):
             await broker.reconcile_pending_orders(db)
+        elif isinstance(broker, TossBroker):
+            await broker.reconcile_live_orders(db)
 
         positions = (
             await db.execute(
                 select(Position).where(Position.mode == active_mode, Position.quantity > 0)
             )
         ).scalars().all()
+        active_sell_rows = (
+            await db.execute(
+                select(OrderJournal).where(
+                    OrderJournal.mode == active_mode,
+                    OrderJournal.side == "SELL",
+                    OrderJournal.status.in_(["PENDING", "PARTIAL"]),
+                )
+            )
+        ).scalars().all()
+        pending_sell_remaining: Dict[str, int] = {}
+        for ord_row in active_sell_rows:
+            rem = max(0, int(ord_row.quantity or 0) - int(ord_row.filled_quantity or 0))
+            if rem > 0:
+                pending_sell_remaining[ord_row.symbol] = pending_sell_remaining.get(ord_row.symbol, 0) + rem
 
         actions: List[Dict[str, Any]] = []
         now = datetime.now(timezone.utc)
@@ -231,10 +257,10 @@ class TradingEngine:
                 )
                 await _notify_telegram(
                     db,
-                    f"⚠️ <b>[{active_mode.upper()}] 자동 청산 보류 (CORPORATE_ACTION_HOLD)</b>\n"
-                    f"종목: {pos.name} ({pos.symbol})\n"
+                    f"⚠️ <b>[{_esc_html(active_mode.upper())}] 자동 청산 보류 (CORPORATE_ACTION_HOLD)</b>\n"
+                    f"종목: {_esc_html(pos.name)} ({_esc_html(pos.symbol)})\n"
                     f"보유 수량: {pos.quantity}주 (임의 수량 보정 미수행)\n"
-                    f"사유: {hold_reason}",
+                    f"사유: {_esc_html(hold_reason)}",
                     context=f"monitor_positions:{pos.symbol}:CORPORATE_ACTION_HOLD",
                 )
                 continue
@@ -325,6 +351,11 @@ class TradingEngine:
             pos.last_stop_check_at = now
 
             if should_sell:
+                sell_qty = max(0, int(pos.quantity) - pending_sell_remaining.get(pos.symbol, 0))
+                if sell_qty <= 0:
+                    actions.append({"symbol": pos.symbol, "status": "PENDING_EXISTS", "reason": reason})
+                    continue
+
                 is_market_closed = bool(session.get("is_holiday") or not session.get("is_regular_open", False))
                 eligible_after = self._next_regular_open_dt(mkt, now, session) if is_market_closed else None
                 slip_bps = float(cost_cfg.get("us_slippage_bps" if mkt == "US" else "kr_slippage_bps", 10.0))
@@ -339,7 +370,7 @@ class TradingEngine:
                         symbol=pos.symbol,
                         name=pos.name,
                         side="SELL",
-                        quantity=pos.quantity,
+                        quantity=sell_qty,
                         price=(quote.price if not is_market_closed else 0.0),
                         reason=reason,
                         ai_provider="risk_guard",
@@ -355,18 +386,20 @@ class TradingEngine:
                         symbol=pos.symbol,
                         name=pos.name,
                         side="SELL",
-                        quantity=pos.quantity,
+                        quantity=sell_qty,
                         reason=reason,
                         ai_provider="risk_guard",
                     )
+                if res.status in ("PENDING", "PARTIAL"):
+                    pending_sell_remaining[pos.symbol] = pending_sell_remaining.get(pos.symbol, 0) + sell_qty
                 actions.append({"symbol": pos.symbol, "status": res.status, "reason": reason})
                 await log_system(db, "WARN", "risk_guard", f"[{active_mode}] 자동 청산({res.status}): {pos.name}({pos.symbol})", reason)
                 await _notify_telegram(
                     db,
-                    f"🔔 <b>[{active_mode.upper()}] 자동 청산 ({res.status})</b>\n"
-                    f"종목: {pos.name} ({pos.symbol})\n"
-                    f"수량: {pos.quantity}주 / 체결가: {res.filled_price:,.2f}\n"
-                    f"사유: {reason}",
+                    f"🔔 <b>[{_esc_html(active_mode.upper())}] 자동 청산 ({_esc_html(res.status)})</b>\n"
+                    f"종목: {_esc_html(pos.name)} ({_esc_html(pos.symbol)})\n"
+                    f"수량: {sell_qty}주 / 체결가: {res.filled_price:,.2f}\n"
+                    f"사유: {_esc_html(reason)}",
                     context=f"monitor_positions:{pos.symbol}:{res.status}",
                 )
 
@@ -381,6 +414,8 @@ class TradingEngine:
         if isinstance(broker, PaperBroker):
             await broker.reconcile_pending_orders(db)
             await broker.refresh_fx_rate(db)
+        elif isinstance(broker, TossBroker):
+            await broker.reconcile_live_orders(db)
 
         balance = await broker.get_balance(db)
         health = await broker.get_health()
@@ -393,12 +428,31 @@ class TradingEngine:
         ).scalars().all()
         pending_orders = (
             await db.execute(
-                select(OrderJournal).where(OrderJournal.mode == mode, OrderJournal.status.in_(["PENDING", "PARTIAL"]))
+                select(OrderJournal).where(
+                    OrderJournal.mode == mode,
+                    OrderJournal.status.in_(["PENDING", "PARTIAL", "SUBMITTING", "UNKNOWN"]),
+                )
             )
         ).scalars().all()
 
         # 시세 노후화 및 미확인 주문 상태 점검
         stale_sec = int(risk_cfg.get("stale_quote_seconds", 900))
+        held_pnl_uncertain_reason = ""
+        if isinstance(broker, PaperBroker) and open_positions:
+            held_eval = await broker.evaluate_held_positions_realtime_pnl(
+                db,
+                stale_quote_seconds=stale_sec,
+            )
+            held_pnl_uncertain_reason = str(held_eval.get("uncertain_reason") or "")
+            if held_pnl_uncertain_reason:
+                await log_system(
+                    db,
+                    "WARN",
+                    "risk_guard",
+                    f"[{mode}] 보유 종목 시세 미확인으로 일일 손익 확정 불가 — 신규 매수 보류",
+                    held_pnl_uncertain_reason,
+                )
+            balance = await broker.get_balance(db)
         quote_stale = False
         last_ok = getattr(broker, "last_success_at", None)
         if last_ok is not None:
@@ -420,6 +474,7 @@ class TradingEngine:
             broker_connected=health.get("connected", False),
             quote_stale=quote_stale,
             order_state_uncertain=len(pending_orders) > 0,
+            held_pnl_uncertain_reason=held_pnl_uncertain_reason,
             ignore_market_hours=force_ignore_hours,
             toss_calendar=kr_calendar,
         )
@@ -449,6 +504,7 @@ class TradingEngine:
                     broker_connected=health.get("connected", False),
                     quote_stale=quote_stale,
                     order_state_uncertain=len(pending_orders) > 0,
+                    held_pnl_uncertain_reason=held_pnl_uncertain_reason,
                     ignore_market_hours=force_ignore_hours,
                     toss_calendar=kr_calendar,
                 )
@@ -462,8 +518,8 @@ class TradingEngine:
         if self.cached_regime is None:
             await self.refresh_market_context()
 
-        # 국내·미국 시장을 각각 구분해 후보 탐색 (후보 탐색과 설명은 장 외 시간에도 수행 가능)
-        markets = [str(m).upper() for m in u_cfg.get("markets", ["KR", "US"])]
+        # 국내(KR) 시장 전용으로 후보 탐색 (미국 시장은 사용하지 않음)
+        markets = ["KR"]
         include_etf = bool(u_cfg.get("include_etf", False))
         evaluated_all: List[Dict[str, Any]] = []
         universe_meta: Dict[str, Any] = {}
@@ -472,10 +528,6 @@ class TradingEngine:
         corp_status_map: Dict[str, Dict[str, Any]] = {}
         now_scan_utc = datetime.now(timezone.utc)
         us_calendar: Optional[Dict[str, Any]] = None
-        if "US" in markets:
-            us_calendar = await get_cached_market_calendar(
-                db, self.toss_broker, "US", now_scan_utc.astimezone(ET).date()
-            )
 
         for mkt in markets:
             u_res = await scan_market_universe(
@@ -603,9 +655,9 @@ class TradingEngine:
                 )
                 await _notify_telegram(
                     db,
-                    f"⚠️ <b>[{mode.upper()}] 신규 매수 제외 (CORPORATE_ACTION_HOLD)</b>\n"
-                    f"종목: {cand['name']} ({sym})\n"
-                    f"사유: {block_reason}",
+                    f"⚠️ <b>[{_esc_html(mode.upper())}] 신규 매수 제외 (CORPORATE_ACTION_HOLD)</b>\n"
+                    f"종목: {_esc_html(cand['name'])} ({_esc_html(sym)})\n"
+                    f"사유: {_esc_html(block_reason)}",
                     context=f"run_scan_and_trade:{sym}:CORPORATE_ACTION_HOLD",
                 )
 
@@ -641,9 +693,9 @@ class TradingEngine:
                         )
                         await _notify_telegram(
                             db,
-                            f"⚠️ <b>[{mode.upper()}] 신규 매수 제외 (CORPORATE_ACTION_HOLD)</b>\n"
-                            f"종목: {cand['name']} ({sym})\n"
-                            f"사유: {block_reason}",
+                            f"⚠️ <b>[{_esc_html(mode.upper())}] 신규 매수 제외 (CORPORATE_ACTION_HOLD)</b>\n"
+                            f"종목: {_esc_html(cand['name'])} ({_esc_html(sym)})\n"
+                            f"사유: {_esc_html(block_reason)}",
                             context=f"run_scan_and_trade:{sym}:trading_suspended",
                         )
                     else:
@@ -737,6 +789,7 @@ class TradingEngine:
                                     price=exec_ref_price,
                                     reason=cand["selection_reason"],
                                     ai_provider="quant_engine",
+                                    idempotency_key=idem_key,
                                 )
                             if order_res.status in ("FILLED", "PARTIAL", "PENDING"):
                                 final_dec = "BUY"
@@ -816,6 +869,20 @@ class TradingEngine:
         positions = (
             await db.execute(select(Position).where(Position.mode == mode, Position.quantity > 0))
         ).scalars().all()
+        active_sell_rows = (
+            await db.execute(
+                select(OrderJournal).where(
+                    OrderJournal.mode == mode,
+                    OrderJournal.side == "SELL",
+                    OrderJournal.status.in_(["PENDING", "PARTIAL"]),
+                )
+            )
+        ).scalars().all()
+        pending_sell_remaining: Dict[str, int] = {}
+        for ord_row in active_sell_rows:
+            rem = max(0, int(ord_row.quantity or 0) - int(ord_row.filled_quantity or 0))
+            if rem > 0:
+                pending_sell_remaining[ord_row.symbol] = pending_sell_remaining.get(ord_row.symbol, 0) + rem
 
         results: List[Dict[str, Any]] = []
         summary: Dict[str, int] = {
@@ -831,6 +898,20 @@ class TradingEngine:
         calendar_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
         for pos in positions:
+            sell_qty = max(0, int(pos.quantity) - pending_sell_remaining.get(pos.symbol, 0))
+            if sell_qty <= 0:
+                summary["pending"] += 1
+                results.append(
+                    {
+                        "symbol": pos.symbol,
+                        "name": pos.name,
+                        "status": "PENDING",
+                        "pnl": 0.0,
+                        "message": "이미 긴급/청산 대기 매도 주문이 접수되어 중복 주문을 생략했습니다.",
+                    }
+                )
+                continue
+
             mkt = (pos.market or infer_market(pos.symbol)).upper()
             if mkt not in calendar_cache:
                 cal_date = now_utc.astimezone(ET if mkt == "US" else KST).date()
@@ -851,7 +932,7 @@ class TradingEngine:
                     symbol=pos.symbol,
                     name=pos.name,
                     side="SELL",
-                    quantity=pos.quantity,
+                    quantity=sell_qty,
                     reason="사용자 원격 긴급 전량 매도",
                     ai_provider="manual_emergency",
                     market=mkt,
@@ -866,10 +947,12 @@ class TradingEngine:
                     symbol=pos.symbol,
                     name=pos.name,
                     side="SELL",
-                    quantity=pos.quantity,
+                    quantity=sell_qty,
                     reason="사용자 원격 긴급 전량 매도",
                     ai_provider="manual_emergency",
                 )
+            if res.status in ("PENDING", "PARTIAL"):
+                pending_sell_remaining[pos.symbol] = pending_sell_remaining.get(pos.symbol, 0) + sell_qty
             status_upper = (res.status or "").upper()
             if status_upper == "FILLED":
                 summary["filled"] += 1
@@ -906,10 +989,10 @@ class TradingEngine:
             )
             await _notify_telegram(
                 db,
-                f"🚨 <b>[{mode.upper()}] 긴급 전량 매도 주의 (전량 미체결)</b>\n"
+                f"🚨 <b>[{_esc_html(mode.upper())}] 긴급 전량 매도 주의 (전량 미체결)</b>\n"
                 f"신규 매수 자동 중지 완료\n"
                 f"처리 종목 수: {len(results)}개\n"
-                f"상세: {status_detail}",
+                f"상세: {_esc_html(status_detail)}",
                 context=f"emergency_liquidate_all:{mode}:incomplete",
             )
         else:
@@ -922,7 +1005,7 @@ class TradingEngine:
             )
             await _notify_telegram(
                 db,
-                f"🚨 <b>[{mode.upper()}] 긴급 전량 매도 완료</b>\n"
+                f"🚨 <b>[{_esc_html(mode.upper())}] 긴급 전량 매도 완료</b>\n"
                 f"신규 매수 자동 중지 완료\n"
                 f"처리 종목 수: {len(results)}개 (매수취소 {cancelled_buys}건)",
                 context=f"emergency_liquidate_all:{mode}:completed",
@@ -933,7 +1016,7 @@ class TradingEngine:
     async def generate_ollama_reports(self, db: AsyncSession, target_symbol: Optional[str] = None) -> List[Report]:
         """Use local Ollama qwen3.5:9b off-path to write daily quant/review & stock reports."""
         cfg = await get_runtime_config(db)
-        mode = cfg.get("trading_mode", "paper")
+        mode = "paper" if not settings.ALLOW_LIVE_TRADING else cfg.get("trading_mode", "paper")
         broker = self.get_broker(mode)
         balance = await broker.get_balance(db)
 

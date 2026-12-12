@@ -164,17 +164,18 @@ async def test_coordinator_serializes_concurrent_executions_without_double_sell(
         (datetime(2028, 10, 5, 10, 0, tzinfo=KST), False, False),
         # 주말 (토요일 2026-12-12)
         (datetime(2026, 12, 12, 10, 0, tzinfo=KST), False, False),
-        # 평일(2026-12-14 월요일) 경계: 08:59, 09:00, 15:19, 15:20, 15:30, 15:31
-        (datetime(2026, 12, 14, 8, 59, tzinfo=KST), False, False),
-        (datetime(2026, 12, 14, 9, 0, tzinfo=KST), True, True),
-        (datetime(2026, 12, 14, 15, 19, tzinfo=KST), True, True),
-        (datetime(2026, 12, 14, 15, 20, tzinfo=KST), True, False),
-        (datetime(2026, 12, 14, 15, 30, tzinfo=KST), True, False),
-        (datetime(2026, 12, 14, 15, 31, tzinfo=KST), False, False),
+        # 평일(2026-12-14 월요일) 경계: 08:59:59, 09:00:00, 15:19:59, 15:20:00, 15:29:59, 15:30:00, 15:30:01
+        (datetime(2026, 12, 14, 8, 59, 59, tzinfo=KST), False, False),
+        (datetime(2026, 12, 14, 9, 0, 0, tzinfo=KST), True, True),
+        (datetime(2026, 12, 14, 15, 19, 59, tzinfo=KST), True, True),
+        (datetime(2026, 12, 14, 15, 20, 0, tzinfo=KST), True, False),
+        (datetime(2026, 12, 14, 15, 29, 59, tzinfo=KST), True, False),
+        (datetime(2026, 12, 14, 15, 30, 0, tzinfo=KST), False, False),
+        (datetime(2026, 12, 14, 15, 30, 1, tzinfo=KST), False, False),
     ],
 )
 def test_kr_market_hours_and_holiday_boundaries(dt_kst, expected_open, expected_buy_allowed):
-    """공휴일(2026~2028)·주말·08:59·15:20·15:31 KST 경계를 market_hours와 risk가 동일하게 판정하는지 검증합니다."""
+    """공휴일(2026~2028)·주말·개장직전/개장/동시호가/마감직전/마감/마감직후 KST 경계를 검증합니다."""
     session = get_market_session_status("KR", dt_kst)
     open_ok, _ = is_regular_market_open(dt_kst)
     buy_ok, _ = is_new_buy_time_allowed(dt_kst)
@@ -183,6 +184,52 @@ def test_kr_market_hours_and_holiday_boundaries(dt_kst, expected_open, expected_
     assert open_ok is expected_open
     assert buy_ok is expected_buy_allowed
     assert "2027-02-09" in DEFAULT_KR_HOLIDAYS
+
+
+def test_kr_market_hours_special_schedules_and_invalid_calendar():
+    """지연 개장(10:00~16:30)·조기 마감(09:00~13:00)·손상 캘린더 Fail-Closed를 검증합니다."""
+    # 1) 지연 개장 (예: 수능일 10:00 ~ 16:30)
+    delayed_cal = {
+        "today": {
+            "date": "2026-12-14",
+            "regularMarket": {"openTime": "10:00:00", "closeTime": "16:30:00"},
+        }
+    }
+    assert is_regular_market_open(datetime(2026, 12, 14, 9, 30, tzinfo=KST), toss_calendar=delayed_cal)[0] is False
+    assert is_new_buy_time_allowed(datetime(2026, 12, 14, 10, 0, tzinfo=KST), toss_calendar=delayed_cal)[0] is True
+    assert is_new_buy_time_allowed(datetime(2026, 12, 14, 16, 19, tzinfo=KST), toss_calendar=delayed_cal)[0] is True
+    assert is_regular_market_open(datetime(2026, 12, 14, 16, 20, tzinfo=KST), toss_calendar=delayed_cal)[0] is True
+    assert is_new_buy_time_allowed(datetime(2026, 12, 14, 16, 20, tzinfo=KST), toss_calendar=delayed_cal)[0] is False
+    assert is_regular_market_open(datetime(2026, 12, 14, 16, 30, tzinfo=KST), toss_calendar=delayed_cal)[0] is False
+
+    # 2) 조기 마감 (09:00 ~ 13:00)
+    early_cal = {
+        "today": {
+            "date": "2026-12-14",
+            "regularMarket": {"openTime": "09:00", "closeTime": "13:00"},
+        }
+    }
+    assert is_new_buy_time_allowed(datetime(2026, 12, 14, 12, 49, tzinfo=KST), toss_calendar=early_cal)[0] is True
+    assert is_new_buy_time_allowed(datetime(2026, 12, 14, 12, 50, tzinfo=KST), toss_calendar=early_cal)[0] is False
+    assert is_regular_market_open(datetime(2026, 12, 14, 13, 0, tzinfo=KST), toss_calendar=early_cal)[0] is False
+
+    # 3) 형식/의미 손상된 캘린더는 Fail-Closed (개장 불가, 확정 일봉 불가)
+    for bad_cal in (
+        {"today": {"regularMarket": {"openTime": "bad", "closeTime": "15:30"}}},
+        {"today": {"regularMarket": {"openTime": "15:30", "closeTime": "09:00"}}},
+        {"today": {"regularMarket": {"openTime": "09:00"}}},
+        {"today": {"regularMarket": "INVALID"}},
+    ):
+        sess = get_market_session_status("KR", datetime(2026, 12, 14, 11, 0, tzinfo=KST), toss_calendar=bad_cal)
+        assert sess["schedule_valid"] is False
+        assert sess["is_regular_open"] is False
+        assert sess["daily_candle_confirmed"] is False
+
+    # 4) 캘린더 없음(None) -> 기본 폴백(09:00~15:30) 및 출처 표기
+    fallback_sess = get_market_session_status("KR", datetime(2026, 12, 14, 11, 0, tzinfo=KST), toss_calendar=None)
+    assert fallback_sess["calendar_source"] == "default_fallback"
+    assert fallback_sess["schedule_valid"] is True
+    assert fallback_sess["is_regular_open"] is True
     assert "2028-10-05" in DEFAULT_KR_HOLIDAYS
 
 

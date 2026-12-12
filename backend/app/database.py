@@ -1,10 +1,24 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from typing import Optional
+
 from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
 from app.config import settings
+
+
+def assert_not_production_db_in_test(target_engine: Optional[AsyncEngine] = None) -> None:
+    """테스트 실행 중 운영 DB(toss_trader.db)로의 연결 또는 초기화를 차단합니다."""
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    eng = target_engine or engine
+    db_path = str(getattr(eng.url, "database", "") or "")
+    if Path(db_path).name == "toss_trader.db":
+        raise RuntimeError(f"테스트 실행 중 운영 DB({db_path}) 접근이 차단되었습니다.")
 
 
 class Base(DeclarativeBase):
@@ -21,6 +35,7 @@ engine = create_async_engine(
 
 @event.listens_for(engine.sync_engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):
+    assert_not_production_db_in_test(engine)
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA journal_mode=WAL;")
     cursor.execute("PRAGMA synchronous=NORMAL;")
@@ -87,14 +102,17 @@ def _migrate_missing_columns(sync_conn) -> None:
     )
 
 
-async def init_db() -> None:
+async def init_db(target_engine: Optional[AsyncEngine] = None) -> None:
     from app.models import trading  # noqa: F401
 
-    async with engine.begin() as conn:
+    active_engine = target_engine or engine
+    assert_not_production_db_in_test(active_engine)
+    async with active_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_migrate_missing_columns)
 
 
 async def get_db():
+    assert_not_production_db_in_test(engine)
     async with AsyncSessionLocal() as session:
         yield session

@@ -6,13 +6,13 @@
 
 ## 1. 주요 특징 및 아키텍처
 
-- **운용 범위 (모의 운용 전용)**: 현재 시스템은 모의 운용(`TRADING_MODE=paper`, `ALLOW_LIVE_TRADING=False`) 전용으로 구성되어 있습니다. 국내 주식(`KOSPI`·`KOSDAQ`, 초기 자금 `100,000원` 기준) 및 미국 주식(`NYSE`·`NASDAQ`·`AMEX`, 초기 자금 `$100.0` 기준)을 분리 원장으로 모의 스윙 운용하며, 한국 정규장(`09:00~15:30 KST`) 및 미국 정규장(`09:30~16:00 ET`, 서머타임 자동 반영)·휴장일을 준수합니다.
+- **운용 범위 (국내 주식 모의 운용 전용)**: 현재 시스템은 **국내 주식(`KOSPI`·`KOSDAQ`, 초기 자금 `100,000원` 기준)** 모의 스윙 운용(`TRADING_MODE=paper`, `ALLOW_LIVE_TRADING=False`) 전용으로 구성되어 있으며, 한국 정규장(`09:00~15:30 KST`)·휴장일을 준수합니다. (미국 시장은 운용하지 않으며 스캔 대상은 `KR`로 고정됩니다.)
 - **실주문 구조적 차단 및 실거래 전환 선행 조건**: `ALLOW_LIVE_TRADING=False` 기본값 하에 `PaperBroker`, `TossBroker.place_order`, `runtime_config` API/프리셋 경로에서 실주문 API 호출 및 `live` 모드 전환을 구조적으로 차단합니다. 실거래 전환을 위해서는 (1) 사용자 명시적 승인, (2) `ALLOW_LIVE_TRADING=true` 설정, (3) 토스증권 Open API 실계좌·키 및 호가/주문 스펙 검증, (4) 모의 운용·백테스트 검증 완료가 선행되어야 합니다.
 - **정량 스윙 + Gemini 설명 분리**: 종목 순위·매매·수량은 정량 탐색기(`screener.py`)와 리스크 엔진(`risk.py`)이 결정하며, Gemini는 선정 후보에 대한 초보자용 한국어 설명(선정 이유·위험 요인·뉴스/공시 출처·정보 부족 사항)만 담당합니다.
 - **조사 및 설계 문서**: [docs/TOSS_API_SURVEY.md](docs/TOSS_API_SURVEY.md), [docs/DESIGN_AND_PLAN.md](docs/DESIGN_AND_PLAN.md)
 - **모의/실전 통합 파이프라인**: `PaperBroker`(모의투자)와 `TossBroker`(토스증권 Open API 실전투자)가 동일한 전략·AI·리스크 엔진을 공유합니다.
 - **2단계 AI 역할 분담 (`requests` 기반 하이브리드 클라이언트)**:
-  - **Gemini**: 1차 후보 스크리닝, 시황 요약 및 일봉 기술적 지표·뉴스·시장 레짐 기반 최종 매매 의사결정 (**Fail-Closed** — 95% RPD 안전선, PT 자정 리셋, 쿨다운 가드)
+  - **Gemini**: 정량 스윙 전략이 선정한 후보의 초보자용 한국어 설명(`explain_candidate`), 시황 요약 및 보고서 생성 (종목 순위·주문·수량은 결정하지 않으며, 실패 시 `'미확인'` 기록 후 정량 규칙으로만 진행)
   - **Ollama (`qwen3.5:9b`)**: 매매 크리티컬 패스에서 분리된 Read-Only Observer — 전역 추론 직렬화(`threading.Lock`), `/api/tags` 60s 헬스 캐시, `num_ctx` 제한, `<think>` 정제 적용 하에 백그라운드 요약 및 보고서 폴백 전담
 - **리스크 관리 (Safety Guard)**:
   - 일일 누적 손실 **`-5%`** 도달 시 당일 신규 매수 전면 중단 (DB 영속 Sticky Circuit Breaker)
@@ -20,10 +20,10 @@
   - 기업행위·거래정지 가드(`_inspect_corporate_action_guard`, `inspect_recent_disclosures`): OpenDART 분할·합병·감자·상장폐지 공시 및 `trading_suspended` 감지 시 신규 매수 차단 및 자동 손절 보류(미설정·조회 실패·매핑 누락·수집 범위 초과 상태 및 제목 기반 점검 한계 구분 표시)
   - 대기 주문 안전장치 재검증(`reconcile_pending_orders`, `PENDING_ORDER_POLICY`): `PENDING`·`PARTIAL` 주문 체결 직전 매수 중지·보유 종목 실시간 평가액 기반 일일 손실 한도(Sticky 서킷브레이커)·`BEGIN IMMEDIATE` 경계 내 다중 대기 매수 보유 슬롯 제한·시장 시간·시세 신선도·거래정지·기업행위를 재평가해 유지/보류/취소
   - 일봉·시세 품질 검증(`validate_and_normalize_daily_candles`, `validate_quote_freshness`) 및 체결 시점 분리: 장중 미확정 일봉 제외·최신성 검증, 시세 조회 시각(`fetched_at`)과 원본 시장 발생 시각(`quote_timestamp`)·비실시간 일봉 종가 폴백(`is_realtime=False`) 분리 검증, 장외 자동/긴급 매도 `PENDING` 보류 적용
-  - 당일 시작 자산이 아직 준비되지 않은 첫 대기 매수는 보류 후 재평가한다. 미래 시각과 의미가 검증되지 않은 토스·네이버 시각 필드는 체결 근거로 사용할 수 없다. 현재 해당 공급자의 시각 의미가 검증되지 않아 모의 체결 및 자동 청산이 보류될 수 있다.
+  - 당일 시작 자산이 아직 준비되지 않은 첫 대기 매수는 보류 후 재평가한다. 미래 시각과 의미가 검증되지 않은 토스 시세 시각 필드(`unverified:toss:*`)는 체결 근거로 사용할 수 없으며, 네이버 금융 `localTradedAt`은 명시적 시간대 포함 ISO 8601 포맷으로 파싱되는 경우에만 원본 시각으로 인정한다.
   - DART 미설정·오류·수집 누락은 기업행위 미확인으로 기록하지만 기존 규칙에 따라 그 사실만으로 주문을 차단하지 않는다. 공시 제목 검색은 원장 정합성을 증명하지 않는다.
   - `ExecutionCoordinator`(`asyncio.Lock`) 실행 직렬화, 개별 종목 `stale_quote_seconds` 검증, `idempotency_key` 기반 중복 체결 방지
-- **로컬 바인딩 및 인증 Fail-Closed**: `HOST=127.0.0.1` 기본 바인딩, `HOST=0.0.0.0` 외부 노출 시 `DASHBOARD_AUTH_TOKEN` 미설정이면 기동 차단(Bearer `/api/*` 및 `/ws/live` 보호)
+- **로컬 바인딩 및 인증 Fail-Closed**: `HOST=127.0.0.1` 기본 바인딩, 비루프백 인터페이스(`0.0.0.0`, `::`, 특정 외부/사설 IP, `localhost` 외 호스트명)로 `HOST` 또는 `uvicorn --host` 실행 인자를 지정할 때 `DASHBOARD_AUTH_TOKEN` 미설정이면 기동 차단(Bearer `/api/*` 및 `/ws/live` 보호; 리버스 프록시/터널 경유 노출은 별도 토큰 설정 필요)
 - **텔레그램 실시간 알림**: 체결, 손절/트레일링 익절, 일일 한도 차단, 긴급 매도 알림 전송
 
 ---

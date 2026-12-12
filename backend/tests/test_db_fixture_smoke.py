@@ -48,3 +48,22 @@ async def test_db_session_fixture_wal_and_query(db_session: AsyncSession) -> Non
     assert str(journal_mode).lower() == "wal"
     ping = (await db_session.execute(text("SELECT 1;"))).scalar_one()
     assert ping == 1
+
+
+@pytest.mark.asyncio
+async def test_production_db_access_is_blocked_during_tests(tmp_path: Path) -> None:
+    """테스트 실행 중 운영 DB(toss_trader.db)에 연결·초기화하려 하면 즉시 실패하는지 검증합니다."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from app import database as app_database
+    from app.config import settings
+
+    assert Path(str(app_database.engine.url.database or "")).name != "toss_trader.db"
+    assert Path(settings.DATABASE_URL.replace("sqlite+aiosqlite:///", "")).name != "toss_trader.db"
+
+    prod_like_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'toss_trader.db'}")
+    try:
+        with pytest.raises(RuntimeError, match="운영 DB"):
+            await app_database.init_db(prod_like_engine)
+    finally:
+        await prod_like_engine.dispose()

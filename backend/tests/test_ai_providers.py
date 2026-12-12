@@ -199,3 +199,22 @@ def test_strip_thinking_and_truncate_helpers():
     truncated = truncate_prompt("X" * 1000, 200)
     assert len(truncated) <= 200
     assert "...[truncated]..." in truncated
+
+
+@pytest.mark.asyncio
+async def test_explain_candidate_failure_marks_unconfirmed_without_blocking(tmp_path):
+    """explain_candidate 실패 시 상태를 '미확인'으로 기록하고 정량 매매 파이프라인을 차단하지 않음을 검증합니다."""
+    router = AIRouter(
+        gemini=GeminiProvider("", telemetry=GeminiTelemetry(tmp_path / "g.json")),
+        ollama=LocalLLMProvider(enabled=False, telemetry=LocalLLMTelemetry(tmp_path / "ol.json")),
+    )
+    expl = await router.explain_candidate(
+        db=None,
+        candidate={"symbol": "005930", "name": "삼성전자", "market": "KR", "total_score": 82.0},
+        news_items=[],
+        disclosures=[],
+        min_interval_sec=0.0,
+    )
+    assert expl["status"] == "미확인"
+    assert expl["error"]
+    assert "정량 점수" in expl["selection_reason"]

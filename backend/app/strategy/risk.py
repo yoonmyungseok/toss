@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.strategy.market_hours import KST, get_market_session_status
@@ -34,11 +34,13 @@ def is_new_buy_time_allowed(
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
     kst_dt = dt.astimezone(KST)
-    open_ok, reason = is_regular_market_open(kst_dt, toss_calendar=toss_calendar)
-    if not open_ok:
-        return False, reason
-    if kst_dt.time() >= time(15, 20):
-        return False, "장 마감 동시호가 구간(15:20 이후) 신규 매수 제한"
+    session = get_market_session_status("KR", kst_dt, toss_calendar=toss_calendar)
+    if not session["is_regular_open"]:
+        return False, str(session["status_text"])
+    close_t = time.fromisoformat(str(session.get("close_time") or "15:30:00"))
+    auction_cutoff = (datetime.combine(kst_dt.date(), close_t, tzinfo=KST) - timedelta(minutes=10)).time()
+    if kst_dt.time() >= auction_cutoff:
+        return False, f"장 마감 동시호가 구간({auction_cutoff.strftime('%H:%M')} 이후) 신규 매수 제한"
     return True, "신규 매수 가능 시간"
 
 
@@ -51,6 +53,7 @@ def evaluate_safety_status(
     *,
     quote_stale: bool = False,
     order_state_uncertain: bool = False,
+    held_pnl_uncertain_reason: str = "",
     ignore_market_hours: bool = False,
     toss_calendar: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -66,6 +69,9 @@ def evaluate_safety_status(
 
     if quote_stale:
         reasons.append("시세 데이터가 오래되어 신규 매수를 보류합니다(Stale Quote)")
+
+    if held_pnl_uncertain_reason:
+        reasons.append(held_pnl_uncertain_reason)
 
     if order_state_uncertain:
         reasons.append("미확인/미체결 주문 상태로 잔고가 불확실하여 신규 매수를 보류합니다")

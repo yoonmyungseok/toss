@@ -27,8 +27,9 @@
 - 토큰은 클라이언트당 1개만 유효하므로 `asyncio.Lock`으로 단일 캐시 유지.
 
 ### 2.2 시장 일정·시간대·서머타임 (`backend/app/strategy/market_hours.py`)
-- 한국(`Asia/Seoul`): 정규장 `09:00 ~ 15:30 KST`, 주말·공휴일·토스 KR 캘린더 휴장 반영.
-- 미국(`America/New_York` via `zoneinfo`): 서머타임(EDT/EST) 자동 반영, 정규장 `09:30 ~ 16:00 ET`, 주말·미국 주요 휴장일·토스 US 캘린더 휴장 반영.
+- 한국(`Asia/Seoul`): 정규장 `09:00 ~ 15:30 KST` 반개방(`[open_t, close_t)` 구간, `15:30:00` 정각은 마감 처리), 주말·공휴일·토스 KR 캘린더 휴장 및 개장/마감 특이 일정(지연 개장·조기 마감) 반영.
+- 미국(`America/New_York` via `zoneinfo`): 서머타임(EDT/EST) 자동 반영, 정규장 `09:30 ~ 16:00 ET` 반개방 구간, 주말·미국 주요 휴장일·토스 US 캘린더 휴장 반영.
+- 캘린더 미제공(`None`) 시 기본 정규장/휴장일 폴백을 사용하되, 캘린더 형식·의미가 손상된 경우 Fail-Closed(개장 불가·확정 일봉 불가)로 매매를 보류한다.
 - 장 마감 후 확정 일봉 여부 및 다음 거래일 체결 가능 시각 판정.
 
 ### 2.3 국내·미국 후보 종목 탐색 (`backend/app/strategy/screener.py`)
@@ -53,11 +54,12 @@
   - 미국: 매수/매도 수수료율(`us_fee_rate`), 매도 SEC/TAF 추정 비용(`us_sell_fee_rate`), 슬리피지(`us_slippage_bps`)
 - **예외·장애·보안 처리**:
   - 미체결(`PENDING`), 부분 체결(`PARTIAL`), 거래정지(`trading_suspended`), 휴장, 시세 누락/노후화(종목별 `stale_quote_seconds`), 재시작 시 `idempotency_key` 및 SQLite 부분 유니크 인덱스(`uq_order_journals_mode_idempotency`) 기반 중복 반영 방지.
-  - 일일 누적 손실 `-5%` 서킷브레이커는 `AccountSnapshot.circuit_breaker_triggered` DB 영속 Sticky 플래그로 당일 마감까지 유지된다.
+  - 일일 누적 손실 `-5%` 서킷브레이커는 `AccountSnapshot.circuit_breaker_triggered` DB 영속 Sticky 플래그로 당일 마감까지 유지된다. 일반 신규 매수 스캔 시에도 `evaluate_held_positions_realtime_pnl`로 보유 종목의 실시간 시세 신선도를 재평가해(시세 미확인·노후화 시 신규 매수 보류) 오래된 저장 가격으로 손실 한도를 우회하지 않도록 한다. (단, 시세 조회 I/O와 SQLite `BEGIN IMMEDIATE` 체결 경계 사이의 짧은 시차로 인한 가격 변동 경합 가능성은 남아 있다.)
+  - 실주문 복구 설계(`TossBroker.place_order` / `reconcile_live_orders`, 현재 `ALLOW_LIVE_TRADING=False`로 차단): 전송 전 `SUBMITTING` 상태 사전 저널 영속화, 타임아웃/5xx 등 응답 불명 시 `UNKNOWN` 전환 및 신규 매수 차단(`order_state_uncertain`), 4xx 거절 시에만 `REJECTED` 확정을 구현한다. 단, 토스 Open API의 `clientOrderId` 멱등성 보장 여부 및 `GET /api/v1/orders` 응답의 `clientOrderId` 반환 계약은 실계좌·공식 문서 검증 전까지 미확인 상태이다.
   - 기업행위 가드(`_inspect_corporate_action_guard`): OpenDART 분할·합병·감자·상장폐지 공시 및 `trading_suspended` 감지 시 신규 매수를 차단하고 자동 손절을 보류한다.
   - DART 미설정·오류·불완전 수집은 미확인과 후속 조치를 기록하되 기존 비차단 규칙을 따른다. 제목 검색은 기업행위 부재나 원장 정합성을 증명하지 않는다.
   - 날짜 변경 후 당일 시작 자산이 없는 첫 대기 매수는 보류하고 다음 실행에서 보유 시세를 재검증한다. 원본 의미가 검증되지 않은 토스·네이버 시각과 허용 오차를 넘는 미래 시각은 체결에 사용하지 않는다. 공급자 계약 검증 전 모의 체결이 보류될 수 있다.
-  - `ExecutionCoordinator`(`asyncio.Lock`)로 스캔·모니터링·긴급매도를 직렬화하고, `HOST=127.0.0.1` 기본 바인딩 및 `HOST=0.0.0.0` 시 `DASHBOARD_AUTH_TOKEN` Fail-Closed 인증을 강제한다.
+  - `ExecutionCoordinator`(`asyncio.Lock`)로 스캔·모니터링·긴급매도를 직렬화하고, `HOST=127.0.0.1` 기본 바인딩 및 모든 비루프백 인터페이스(`HOST` 및 `uvicorn --host`) 바인딩 시 `DASHBOARD_AUTH_TOKEN` Fail-Closed 인증을 강제한다.
 
 ### 2.5 Gemini 분석 설명 모듈 (`backend/app/ai/router.py`, `backend/app/strategy/engine.py`)
 - 정량 엔진이 확정한 후보에 대해서만 설명 요청(`explain_candidate_for_beginner`).

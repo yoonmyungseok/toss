@@ -1,9 +1,48 @@
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
-from typing import List
+import sys
+from typing import List, Optional, Sequence
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def is_loopback_host(host: str) -> bool:
+    """IPv4/IPv6 루프백 주소(127.0.0.0/8, ::1) 또는 localhost 여부만 True로 판정합니다."""
+    cleaned = (host or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return False
+    if cleaned.lower() == "localhost":
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if ip_obj.is_loopback:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        return ip_obj.ipv4_mapped.is_loopback
+    return False
+
+
+def extract_cli_bind_hosts(argv: Optional[Sequence[str]] = None) -> List[str]:
+    """uvicorn 등 실행 인자에서 --host 바인딩 주소를 추출합니다."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    hosts: List[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = str(args[idx]).strip()
+        if arg == "--host" and idx + 1 < len(args):
+            hosts.append(str(args[idx + 1]).strip())
+            idx += 2
+            continue
+        if arg.startswith("--host="):
+            hosts.append(arg.split("=", 1)[1].strip())
+        idx += 1
+    return hosts
 
 
 class Settings(BaseSettings):
@@ -67,11 +106,23 @@ class Settings(BaseSettings):
     def validate_security_guard(self) -> "Settings":
         host = (self.HOST or "").strip()
         token = (self.DASHBOARD_AUTH_TOKEN or "").strip()
-        if host in {"0.0.0.0", "::"} and not token:
+        if not is_loopback_host(host) and not token:
             raise ValueError(
-                "HOST='0.0.0.0'으로 외부 바인딩할 때는 반드시 DASHBOARD_AUTH_TOKEN을 설정해야 합니다 (Fail-Closed)."
+                f"비루프백 주소(HOST='{host}')로 외부 바인딩할 때는 반드시 DASHBOARD_AUTH_TOKEN을 설정해야 합니다 (Fail-Closed)."
             )
         return self
+
+    def validate_runtime_bind_security(self, cli_argv: Optional[Sequence[str]] = None) -> None:
+        """설정된 HOST와 실행 인자(--host) 모두에 대해 비루프백 무인증 바인딩을 차단합니다."""
+        self.validate_security_guard()
+        token = (self.DASHBOARD_AUTH_TOKEN or "").strip()
+        if token:
+            return
+        for cli_host in extract_cli_bind_hosts(cli_argv):
+            if not is_loopback_host(cli_host):
+                raise ValueError(
+                    f"실행 인자(--host '{cli_host}')로 비루프백 인터페이스에 바인딩할 때는 반드시 DASHBOARD_AUTH_TOKEN을 설정해야 합니다 (Fail-Closed)."
+                )
 
     @property
     def cors_origin_list(self) -> List[str]:

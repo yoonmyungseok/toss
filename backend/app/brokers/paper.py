@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import uuid
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as XmlET
 
@@ -252,19 +252,26 @@ class PaperBroker(BrokerInterface):
             price = float(price_str) if price_str else 0.0
             change_pct = float(str(data.get("fluctuationsRatio", "0")).replace(",", ""))
             name = data.get("stockName", symbol)
-            # 네이버 응답의 localTradedAt이 있으면 원본 시세 시각으로 기록하고, 없으면 미확인(None)으로 둡니다.
+            # 네이버 응답의 localTradedAt이 명시적 시간대와 함께 ISO 8601로 파싱되면 원본 시세 시각으로 사용합니다.
             origin_ts: Optional[datetime] = None
             ts_src = "unconfirmed"
             raw_local_dt = data.get("localTradedAt")
             if isinstance(raw_local_dt, str) and raw_local_dt.strip():
                 try:
-                    origin_ts = datetime.fromisoformat(raw_local_dt.strip().replace("Z", "+00:00"))
-                    if origin_ts.tzinfo is None:
-                        origin_ts = origin_ts.replace(tzinfo=KST)
-                    # 필드의 의미와 시간대가 외부 명세로 검증되지 않아 체결에 사용하지 않습니다.
-                    ts_src = "unverified:naver:localTradedAt"
+                    parsed_local_dt = datetime.fromisoformat(raw_local_dt.strip().replace("Z", "+00:00"))
+                    if parsed_local_dt.tzinfo is not None:
+                        origin_ts = parsed_local_dt
+                        ts_src = "naver:localTradedAt"
+                    else:
+                        origin_ts = parsed_local_dt.replace(tzinfo=KST)
+                        ts_src = "unverified:naver:localTradedAt"
                 except ValueError:
                     origin_ts = None
+            trade_stop = data.get("tradeStopType")
+            is_naver_suspended = (
+                isinstance(trade_stop, dict)
+                and str(trade_stop.get("name") or "").strip().upper() not in ("", "TRADING")
+            )
             self.last_success_at = datetime.now(timezone.utc)
             self.last_source = "naver_finance"
             self.last_error = ""
@@ -284,6 +291,7 @@ class PaperBroker(BrokerInterface):
                 is_realtime=True,
                 price_basis="realtime",
                 timestamp_source=ts_src,
+                trading_suspended=is_naver_suspended,
             )
         except Exception as exc:
             self.last_error = str(exc)
@@ -339,6 +347,69 @@ class PaperBroker(BrokerInterface):
         except Exception as exc:
             self.last_error = f"네이버 일봉 폴백 파싱 실패({symbol}): {type(exc).__name__}: {exc}"
             return []
+
+    async def evaluate_held_positions_realtime_pnl(
+        self,
+        db: AsyncSession,
+        *,
+        now: Optional[datetime] = None,
+        stale_quote_seconds: int = 900,
+    ) -> Dict[str, Any]:
+        """
+        일반 신규 매수 전 보유 종목의 최신·실시간 시세를 재검증해 일일 손익 평가를 최신화합니다.
+        보유 종목 중 하나라도 시세가 누락·노후화·비실시간 폴백이면 uncertain_reason을 반환해 신규 매수를 보류합니다.
+        """
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        snap = await self._ensure_ledger(db, now=now_dt)
+        held_positions = (
+            await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))
+        ).scalars().all()
+
+        if not held_positions:
+            return {
+                "uncertain_reason": "",
+                "evaluated_quotes": {},
+                "daily_pnl_pct": float(
+                    round(
+                        ((snap.total_equity_krw - snap.daily_start_equity_krw) / snap.daily_start_equity_krw * 100.0)
+                        if snap.daily_start_equity_krw > 0
+                        else 0.0,
+                        2,
+                    )
+                ),
+            }
+
+        uncertain_reason = ""
+        evaluated_quotes: Dict[str, float] = {}
+        for pos in held_positions:
+            if (pos.currency or "KRW") != "KRW":
+                continue
+            q_pos = await self.get_quote(db, pos.symbol)
+            q_ok, q_err = validate_quote_freshness(
+                q_pos,
+                now=now_dt if now is not None else datetime.now(timezone.utc),
+                stale_seconds=stale_quote_seconds,
+            )
+            if not q_ok or q_pos is None:
+                uncertain_reason = f"보유 종목({pos.symbol}) 시세 미확인/노후화로 일일 손실 한도 평가 불가({q_err})"
+                break
+            evaluated_quotes[pos.symbol] = float(q_pos.price)
+            pos.current_price = float(q_pos.price)
+
+        if evaluated_quotes:
+            await self._refresh_snapshot_totals(db, snap)
+            await db.commit()
+
+        if not uncertain_reason and float(snap.daily_start_equity_krw or 0.0) <= 0:
+            uncertain_reason = "당일 시작 자산이 유효하지 않아 일일 손실 한도 평가 불가"
+
+        return {
+            "uncertain_reason": uncertain_reason,
+            "evaluated_quotes": evaluated_quotes,
+            "daily_pnl_pct": float(snap.daily_pnl_pct or 0.0),
+        }
 
     async def get_balance(self, db: AsyncSession) -> Dict[str, Any]:
         snap = await self._ensure_ledger(db)
@@ -813,6 +884,8 @@ class PaperBroker(BrokerInterface):
             if snap_ro is not None and snap_ro.date_str == today_kst and float(snap_ro.daily_start_equity_krw or 0.0) > 0:
                 krw_eval = 0.0
                 for pos in held_positions:
+                    if (pos.currency or "KRW") != "KRW":
+                        continue
                     q_pos, q_ok, q_err = await _get_checked_quote(pos.symbol)
                     if not q_ok or q_pos is None:
                         pnl_uncertain_reason = (
@@ -820,8 +893,7 @@ class PaperBroker(BrokerInterface):
                         )
                         break
                     evaluated_quotes[pos.symbol] = float(q_pos.price)
-                    if (pos.currency or "KRW") == "KRW":
-                        krw_eval += float(q_pos.price) * pos.quantity
+                    krw_eval += float(q_pos.price) * pos.quantity
                 if not pnl_uncertain_reason:
                     realtime_equity_krw = float(snap_ro.cash_krw or 0.0) + krw_eval
                     start_eq = float(snap_ro.daily_start_equity_krw)
@@ -880,10 +952,13 @@ class PaperBroker(BrokerInterface):
                 hold_reasons[row.id] = f"장 운영 외 시간/휴장({session.get('status_text', '휴장')})으로 대기 유지"
                 continue
 
-            # 국내 신규 매수는 정규장 마감 동시호가(15:20 KST 이후) 진입 제한
-            if side_up == "BUY" and mkt == "KR" and now_dt.astimezone(KST).time() >= time(15, 20):
-                hold_reasons[row.id] = "장 마감 동시호가 구간(15:20 KST 이후) 신규 매수 대기로 유지"
-                continue
+            # 국내 신규 매수는 정규장 마감 동시호가(마감 10분 전 이후) 진입 제한
+            if side_up == "BUY" and mkt == "KR":
+                close_t = time.fromisoformat(str(session.get("close_time") or "15:30:00"))
+                auction_cutoff = (datetime.combine(now_dt.astimezone(KST).date(), close_t, tzinfo=KST) - timedelta(minutes=10)).time()
+                if now_dt.astimezone(KST).time() >= auction_cutoff:
+                    hold_reasons[row.id] = f"장 마감 동시호가 구간({auction_cutoff.strftime('%H:%M')} KST 이후) 신규 매수 대기로 유지"
+                    continue
 
             q, q_ok, q_err = await _get_checked_quote(row.symbol)
             if not q_ok or q is None:

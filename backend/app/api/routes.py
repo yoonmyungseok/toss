@@ -516,7 +516,8 @@ async def get_dashboard_overview(
     db: AsyncSession = Depends(get_db),
 ):
     cfg = await get_runtime_config(db)
-    active_mode = mode or cfg.get("trading_mode", "paper")
+    requested_mode = mode or cfg.get("trading_mode", "paper")
+    active_mode = "paper" if not settings.ALLOW_LIVE_TRADING else requested_mode
     broker = trading_engine.get_broker(active_mode)
 
     if trading_engine.cached_regime is None or trading_engine.cached_macro is None:
@@ -596,9 +597,13 @@ async def get_dashboard_overview(
             return default
 
     ollama_tel = telemetry.get("ollama", {})
-    ollama_today = ollama_tel.get("today", {})
     ollama_online = bool(ollama_tel.get("online", False))
-    ollama_last_err = ollama_today.get("last_error")
+    ollama_recent = ollama_tel.get("recent_event") or {}
+    ollama_last_err = (
+        ollama_tel.get("top_error")
+        or (ollama_recent.get("error_message") if ollama_recent and not ollama_recent.get("success", True) else None)
+        or None
+    )
     integration_health = {
         "opendart": get_opendart_health(),
         "telegram": get_telegram_health(),
@@ -640,7 +645,12 @@ async def get_dashboard_overview(
                 "avg_price": p.avg_price,
                 "current_price": p.current_price,
                 "peak_price": p.peak_price,
-                "pnl_krw": round((p.current_price - p.avg_price) * p.quantity, 2 if (p.currency or "KRW") == "USD" else 0),
+                "pnl_krw": round(
+                    (p.current_price - p.avg_price)
+                    * p.quantity
+                    * (float(balance.get("fx_rate_krw_per_usd") or 1350.0) if (p.currency or "KRW") == "USD" else 1.0),
+                    0,
+                ),
                 "pnl_pct": round(((p.current_price / p.avg_price - 1.0) * 100.0) if p.avg_price > 0 else 0.0, 2),
                 "holding_days": max(0, (now_utc - (p.opened_at.replace(tzinfo=timezone.utc) if p.opened_at.tzinfo is None else p.opened_at)).days),
                 "max_holding_days": p.max_holding_days or int(cfg.get("risk", {}).get("max_holding_days", 15)),
@@ -776,6 +786,13 @@ async def resume_buying(db: AsyncSession = Depends(get_db)):
 
 @router.post("/control/emergency-sell")
 async def emergency_sell(req: EmergencySellReq, db: AsyncSession = Depends(get_db)):
+    if req.mode not in ("paper", "live"):
+        raise HTTPException(status_code=400, detail="mode는 paper 또는 live여야 합니다.")
+    if req.mode == "live" and not settings.ALLOW_LIVE_TRADING:
+        raise HTTPException(
+            status_code=403,
+            detail="초기 모의 운용 범위에서는 실거래(live) 긴급 매도가 구조적으로 차단되어 있습니다.",
+        )
     if req.confirm_text != "전량매도":
         raise HTTPException(status_code=400, detail="확인 문구('전량매도')가 일치하지 않습니다.")
     return await execution_coordinator.emergency_liquidate_all(db, req.mode)
@@ -858,9 +875,9 @@ async def apply_preset(name: str, db: AsyncSession = Depends(get_db)):
     if not preset:
         raise HTTPException(status_code=404, detail="프리셋을 찾을 수 없습니다.")
     cfg = json.loads(preset.config_json)
-    await update_runtime_config(db, cfg, preset_name=name)
+    updated = await update_runtime_config(db, cfg, preset_name=name)
     await log_system(db, "INFO", "settings", f"프리셋 적용: {name}")
-    return cfg
+    return updated
 
 
 @router.post("/backtest/compare")
@@ -1010,7 +1027,7 @@ async def get_strategy_funnel(
             "total_fee_krw": round(total_fee, 0),
             "total_tax_krw": round(total_tax, 0),
             "total_realized_pnl_krw": round(total_pnl, 0),
-            "net_pnl_krw": round(total_pnl - total_fee - total_tax, 0),
+            "net_pnl_krw": round(total_pnl, 0),
         },
         "blockers": blockers,
         "exit_reasons": exit_reasons,
@@ -1077,8 +1094,8 @@ async def list_logs(
             "id": r.id,
             "level": r.level,
             "module": r.module,
-            "message": r.message,
-            "details": r.details,
+            "message": sanitize_text_for_logs(r.message),
+            "details": sanitize_text_for_logs(r.details),
             "created_at": _iso_utc(r.created_at),
         }
         for r in rows

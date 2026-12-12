@@ -304,3 +304,114 @@ async def test_overview_integration_health_and_strategy_funnel_stages(db_session
     overview = await get_dashboard_overview(mode="paper", db=db_session)
     assert "integration_health" in overview
     assert set(overview["integration_health"].keys()) == {"opendart", "telegram", "ollama"}
+
+
+@pytest.mark.asyncio
+async def test_toss_broker_presend_journal_unknown_recovery_and_idempotency(monkeypatch, db_session):
+    """가짜 TossBroker에서 전송 전 저널 영속화, 응답 유실 시 UNKNOWN 전환, 중복 전송 차단, 재조회 복구를 검증합니다."""
+    from sqlalchemy import func, select
+    from app.brokers.toss import TossBroker
+    from app.config import settings
+    from app.models.trading import OrderJournal
+
+    broker = TossBroker()
+    broker.api_key = "fake-live-key"
+    broker.api_secret = "fake-live-secret"
+
+    # 기본값 ALLOW_LIVE_TRADING=False에서는 구조적으로 BLOCKED
+    assert settings.ALLOW_LIVE_TRADING is False
+    blocked_res = await broker.place_order(db_session, "005930", "삼성전자", "BUY", 1, 70000.0)
+    assert blocked_res.status == "BLOCKED"
+
+    # 격리된 가짜 브로커 테스트에서만 ALLOW_LIVE_TRADING=True 패치 (실제 네트워크 호출 없음)
+    monkeypatch.setattr(settings, "ALLOW_LIVE_TRADING", True)
+
+    seen_pre_send_status = []
+
+    async def fake_timeout_request(db, method, path, operation, **kwargs):
+        if method == "POST" and path == "/api/v1/orders":
+            # 전송 시점에 이미 DB에 SUBMITTING 상태로 영속화되어 있어야 함
+            rows = (await db.execute(select(OrderJournal).where(OrderJournal.mode == "live"))).scalars().all()
+            seen_pre_send_status.extend([r.status for r in rows])
+            broker._last_http_status = None
+            broker._last_request_ambiguous = True
+            broker.last_error = "ReadTimeout"
+            return None
+        return None
+
+    monkeypatch.setattr(broker, "_request", fake_timeout_request)
+    res_unknown = await broker.place_order(
+        db_session,
+        "005930",
+        "삼성전자",
+        "BUY",
+        2,
+        70000.0,
+        idempotency_key="live-idem-timeout-1",
+    )
+    assert seen_pre_send_status == ["SUBMITTING"]
+    assert res_unknown.status == "UNKNOWN"
+
+    # 동일 idempotency_key 재호출 시 UNKNOWN 상태에서도 중복 전송 차단
+    res_dup = await broker.place_order(
+        db_session,
+        "005930",
+        "삼성전자",
+        "BUY",
+        2,
+        70000.0,
+        idempotency_key="live-idem-timeout-1",
+    )
+    assert res_dup.order_id == res_unknown.order_id
+    assert res_dup.status == "UNKNOWN"
+    cnt = (
+        await db_session.execute(
+            select(func.count()).select_from(OrderJournal).where(OrderJournal.idempotency_key == "live-idem-timeout-1")
+        )
+    ).scalar_one()
+    assert cnt == 1
+
+    # 재조회(reconcile_live_orders)에서 clientOrderId로 체결 내역을 찾으면 FILLED로 복구
+    async def fake_reconcile_request(db, method, path, operation, **kwargs):
+        if method == "GET" and path == "/api/v1/orders":
+            return {
+                "result": [
+                    {
+                        "orderId": "TOSS-ORD-999",
+                        "clientOrderId": res_unknown.order_id,
+                        "status": "FILLED",
+                        "filledQuantity": "2",
+                        "filledPrice": "70000",
+                    }
+                ]
+            }
+        return None
+
+    monkeypatch.setattr(broker, "_request", fake_reconcile_request)
+    reconciled = await broker.reconcile_live_orders(db_session)
+    assert reconciled == 1
+    row = (
+        await db_session.execute(select(OrderJournal).where(OrderJournal.idempotency_key == "live-idem-timeout-1"))
+    ).scalar_one()
+    assert row.status == "FILLED"
+    assert row.order_id == "TOSS-ORD-999"
+    assert row.filled_quantity == 2
+
+    # 4xx 확정 거절은 UNKNOWN이 아닌 REJECTED로 기록됨
+    async def fake_400_request(db, method, path, operation, **kwargs):
+        broker._last_http_status = 400
+        broker._last_request_ambiguous = False
+        broker.last_error = "HTTP 400: invalid order"
+        return None
+
+    monkeypatch.setattr(broker, "_request", fake_400_request)
+    res_400 = await broker.place_order(
+        db_session,
+        "005930",
+        "삼성전자",
+        "BUY",
+        1,
+        70000.0,
+        idempotency_key="live-idem-400-1",
+    )
+    assert res_400.status == "REJECTED"

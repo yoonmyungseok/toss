@@ -18,6 +18,7 @@ from app.services.runtime_config import ensure_defaults
 
 @pytest.fixture
 def api_client(
+    async_engine,
     async_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> TestClient:
@@ -28,6 +29,8 @@ def api_client(
             yield session
 
     app.dependency_overrides[get_db] = _override_get_db
+    monkeypatch.setattr("app.database.engine", async_engine)
+    monkeypatch.setattr("app.database.AsyncSessionLocal", async_session_factory)
     monkeypatch.setattr("app.main.AsyncSessionLocal", async_session_factory)
     monkeypatch.setattr(settings, "HOST", "127.0.0.1")
     monkeypatch.setattr(settings, "DASHBOARD_AUTH_TOKEN", "")
@@ -45,12 +48,29 @@ def test_config_defaults_and_fail_closed_guard() -> None:
     assert local_cfg.HOST == "127.0.0.1"
     assert local_cfg.DASHBOARD_AUTH_TOKEN == ""
 
-    with pytest.raises(ValueError, match="DASHBOARD_AUTH_TOKEN"):
-        Settings(_env_file=None, HOST="0.0.0.0", DASHBOARD_AUTH_TOKEN="")
+    for loopback_host in ("127.0.0.1", "127.0.1.1", "::1", "[::1]", "localhost", "LOCALHOST"):
+        cfg = Settings(_env_file=None, HOST=loopback_host, DASHBOARD_AUTH_TOKEN="")
+        assert cfg.HOST == loopback_host
 
-    remote_cfg = Settings(_env_file=None, HOST="0.0.0.0", DASHBOARD_AUTH_TOKEN="strong-token")
-    assert remote_cfg.HOST == "0.0.0.0"
-    assert remote_cfg.DASHBOARD_AUTH_TOKEN == "strong-token"
+    for non_loopback_host in ("0.0.0.0", "::", "192.168.0.10", "10.0.0.5", "2001:db8::1", "my-mac.local", ""):
+        with pytest.raises(ValueError, match="DASHBOARD_AUTH_TOKEN"):
+            Settings(_env_file=None, HOST=non_loopback_host, DASHBOARD_AUTH_TOKEN="")
+
+        remote_cfg = Settings(_env_file=None, HOST=non_loopback_host, DASHBOARD_AUTH_TOKEN="strong-token")
+        assert remote_cfg.HOST == non_loopback_host
+        assert remote_cfg.DASHBOARD_AUTH_TOKEN == "strong-token"
+
+    # HOST=127.0.0.1이어도 실행 인자(--host)가 비루프백이고 토큰이 없으면 차단
+    local_cfg.validate_runtime_bind_security(["--host", "127.0.0.1"])
+    local_cfg.validate_runtime_bind_security(["--host=::1"])
+    with pytest.raises(ValueError, match="DASHBOARD_AUTH_TOKEN"):
+        local_cfg.validate_runtime_bind_security(["--host", "192.168.0.10", "--port", "8000"])
+    with pytest.raises(ValueError, match="DASHBOARD_AUTH_TOKEN"):
+        local_cfg.validate_runtime_bind_security(["--host=0.0.0.0"])
+
+    # 토큰이 있으면 실행 인자 비루프백 바인딩 허용
+    remote_with_token = Settings(_env_file=None, HOST="127.0.0.1", DASHBOARD_AUTH_TOKEN="strong-token")
+    remote_with_token.validate_runtime_bind_security(["--host", "192.168.0.10"])
 
 
 def test_rest_api_requires_bearer_token_when_configured(
@@ -189,3 +209,53 @@ async def test_settings_and_preset_force_paper_mode_when_live_blocked(
         ).scalar_one()
         saved_cfg = json.loads(row.config_json)
         assert saved_cfg["trading_mode"] == "paper"
+
+
+@pytest.mark.asyncio
+async def test_funnel_no_double_fee_deduction_and_overview_mode_clamped(async_session_factory, monkeypatch):
+    """전략 퍼널 순손익이 수수료/세금을 이중 차감하지 않고, ALLOW_LIVE_TRADING=False 시 ?mode=live와 프리셋이 paper로 고정된다."""
+    import json
+    from app.api.routes import apply_preset, get_dashboard_overview, get_strategy_funnel
+    from app.config import settings
+    from app.models.trading import OrderJournal, SettingPreset
+
+    monkeypatch.setattr(settings, "ALLOW_LIVE_TRADING", False)
+    async with async_session_factory() as db:
+        db.add(
+            OrderJournal(
+                mode="paper",
+                market="KR",
+                currency="KRW",
+                order_id="PAPER-FUNNEL-1",
+                symbol="005930",
+                name="삼성전자",
+                side="SELL",
+                quantity=1,
+                price=60_000.0,
+                filled_quantity=1,
+                filled_price=60_000.0,
+                fee_krw=9.0,
+                tax_krw=108.0,
+                realized_pnl_krw=9_883.0,
+                status="FILLED",
+                applied_to_ledger=True,
+            )
+        )
+        db.add(
+            SettingPreset(
+                name="test-live-preset",
+                description="test",
+                config_json=json.dumps({"trading_mode": "live"}),
+            )
+        )
+        await db.commit()
+
+        funnel = await get_strategy_funnel(mode="paper", days=14, db=db)
+        assert funnel["kpi"]["total_realized_pnl_krw"] == 9_883.0
+        assert funnel["kpi"]["net_pnl_krw"] == 9_883.0
+
+        applied = await apply_preset("test-live-preset", db=db)
+        assert applied["trading_mode"] == "paper"
+
+        overview = await get_dashboard_overview(mode="live", db=db)
+        assert overview["active_mode"] == "paper"

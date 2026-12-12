@@ -152,6 +152,69 @@ def is_market_holiday(
     return False, "정상 거래일"
 
 
+def _parse_calendar_time(raw_val: Any, tz: ZoneInfo) -> Optional[time]:
+    """캘린더 필드의 HH:MM[:SS] 또는 ISO 8601 시각 문자열을 시장 현지 time으로 파싱합니다."""
+    if not isinstance(raw_val, str):
+        return None
+    val = raw_val.strip()
+    if not val:
+        return None
+    if "T" in val or val.endswith("Z"):
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return None
+            return dt.astimezone(tz).time().replace(microsecond=0)
+        except ValueError:
+            return None
+    parts = val.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+        return time(hh, mm, ss)
+    except ValueError:
+        return None
+
+
+def _resolve_calendar_session_window(
+    tz: ZoneInfo,
+    toss_calendar: Optional[Dict[str, Any]],
+    default_open: time,
+    default_close: time,
+) -> Tuple[time, time, str, bool, str]:
+    """토스 캘린더의 개장·마감 시각을 검증해 반환합니다. 형식/의미가 손상된 경우 Fail-Closed 처리합니다."""
+    if toss_calendar is None:
+        return default_open, default_close, "default_fallback", True, ""
+    if not isinstance(toss_calendar, dict):
+        return default_open, default_close, "invalid_calendar", False, "장 운영 캘린더 응답 형식이 올바르지 않아 매매를 보류합니다"
+
+    cal_day = toss_calendar["today"] if isinstance(toss_calendar.get("today"), dict) else toss_calendar
+    reg = cal_day.get("regularMarket")
+    if reg is None:
+        return default_open, default_close, "toss_calendar_holiday", True, ""
+    if not isinstance(reg, dict):
+        return default_open, default_close, "invalid_calendar", False, "장 운영 캘린더 regularMarket 형식이 올바르지 않아 매매를 보류합니다"
+
+    open_keys = ("openTime", "startTime", "openAt", "startAt", "open", "start")
+    close_keys = ("closeTime", "endTime", "closeAt", "endAt", "close", "end")
+    raw_open = next((reg[k] for k in open_keys if k in reg and reg[k] is not None), None)
+    raw_close = next((reg[k] for k in close_keys if k in reg and reg[k] is not None), None)
+
+    if raw_open is None and raw_close is None:
+        return default_open, default_close, "toss_calendar_default_hours", True, ""
+    if raw_open is None or raw_close is None:
+        return default_open, default_close, "invalid_calendar", False, "장 운영 캘린더 개장/마감 시각 쌍이 불완전해 매매를 보류합니다"
+
+    parsed_open = _parse_calendar_time(raw_open, tz)
+    parsed_close = _parse_calendar_time(raw_close, tz)
+    if parsed_open is None or parsed_close is None or parsed_open >= parsed_close:
+        return default_open, default_close, "invalid_calendar", False, "장 운영 캘린더 개장/마감 시각 검증 실패로 매매를 보류합니다"
+
+    return parsed_open, parsed_close, "toss_calendar_custom", True, ""
+
+
 def get_market_session_status(
     market: str,
     now: Optional[datetime] = None,
@@ -166,29 +229,38 @@ def get_market_session_status(
     holiday, holiday_reason = is_market_holiday(m, local_dt.date(), toss_calendar)
 
     if m == "KR":
-        open_t, close_t = time(9, 0), time(15, 30)
+        default_open, default_close = time(9, 0), time(15, 30)
         dst = False
-        session_kst_desc = "09:00 ~ 15:30 KST"
     else:
-        open_t, close_t = time(9, 30), time(16, 0)
+        default_open, default_close = time(9, 30), time(16, 0)
         dst = is_us_dst(local_dt)
+
+    open_t, close_t, calendar_source, schedule_valid, invalid_reason = _resolve_calendar_session_window(
+        tz, toss_calendar, default_open, default_close
+    )
+    if m == "KR":
+        session_kst_desc = f"{open_t.strftime('%H:%M')} ~ {close_t.strftime('%H:%M')} KST"
+    else:
         session_kst_desc = "22:30 ~ 05:00 KST (서머타임 EDT)" if dst else "23:30 ~ 06:00 KST (동절기 EST)"
 
     if holiday:
         is_open = False
         status_text = holiday_reason
+    elif not schedule_valid:
+        is_open = False
+        status_text = invalid_reason
     elif local_dt.time() < open_t:
         is_open = False
         status_text = f"정규장 개장 전 ({local_dt.strftime('%H:%M')} 현지시각)"
-    elif local_dt.time() > close_t:
+    elif local_dt.time() >= close_t:
         is_open = False
         status_text = f"정규장 마감 ({local_dt.strftime('%H:%M')} 현지시각)"
     else:
         is_open = True
         status_text = "정규장 운영 중"
 
-    # 장 마감 후 확정 일봉 사용 가능 여부: 주말/휴장이거나 마감 시각 이후면 당일 확정, 개장 중이면 전일까지 확정
-    daily_confirmed = (not is_open) and (holiday or local_dt.time() >= close_t)
+    # 장 마감 후 확정 일봉 사용 가능 여부: 주말/휴장이거나 마감 시각 이상이면 당일 확정, 개장 중/일정 오류 시 미확정
+    daily_confirmed = schedule_valid and (not is_open) and (holiday or local_dt.time() >= close_t)
 
     return {
         "market": m,
@@ -197,6 +269,10 @@ def get_market_session_status(
         "kst_time": kst_dt.isoformat(),
         "is_dst": dst,
         "session_kst_desc": session_kst_desc,
+        "open_time": open_t.strftime("%H:%M:%S"),
+        "close_time": close_t.strftime("%H:%M:%S"),
+        "calendar_source": calendar_source,
+        "schedule_valid": schedule_valid,
         "is_holiday": holiday,
         "is_regular_open": is_open,
         "status_text": status_text,

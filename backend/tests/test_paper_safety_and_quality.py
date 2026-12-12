@@ -753,3 +753,143 @@ async def test_corporate_action_unconfirmed_logs_reason_and_followup_without_blo
             await db.execute(select(SystemLog).where(SystemLog.module == "corporate_action_guard"))
         ).scalars().all()
         assert any("UNCONFIGURED" in l.message and "DART_API_KEY" in l.details for l in logs)
+
+
+@pytest.mark.asyncio
+async def test_monitor_positions_prevents_duplicate_pending_sell_and_escapes_telegram_html(async_session_factory):
+    """장외 시간/보류로 PENDING 매도가 남아 있으면 중복 매도 주문을 생성하지 않고, 텔레그램 HTML 특수문자를 이스케이프한다."""
+    sent_messages: list[str] = []
+
+    async def fake_send_telegram(msg: str) -> bool:
+        sent_messages.append(msg)
+        return True
+
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        db.add(
+            AccountSnapshot(
+                mode="paper",
+                date_str=datetime.now(KST).strftime("%Y-%m-%d"),
+                cash_krw=50_000.0,
+                total_equity_krw=100_000.0,
+                daily_start_equity_krw=100_000.0,
+            )
+        )
+        db.add(
+            Position(
+                mode="paper",
+                market="KR",
+                currency="KRW",
+                symbol="005930",
+                name="삼성전자<테스트>",
+                quantity=2,
+                avg_price=60_000.0,
+                current_price=50_000.0,
+                peak_price=60_000.0,
+            )
+        )
+        await db.commit()
+
+        now_utc = datetime.now(timezone.utc)
+        fresh_q = QuoteData(
+            symbol="005930",
+            name="삼성전자<테스트>",
+            price=50_000.0,
+            change_pct=-16.67,
+            volume=100,
+            trading_value=5_000_000.0,
+            high=51_000.0,
+            low=49_000.0,
+            open_price=51_000.0,
+            source="mock",
+            fetched_at=now_utc,
+            quote_timestamp=now_utc,
+        )
+        closed_session = {
+            "market": "KR",
+            "is_holiday": False,
+            "is_regular_open": False,
+            "status_text": "정규장 마감",
+            "daily_candle_confirmed": True,
+        }
+
+        tr_engine = TradingEngine()
+        with (
+            patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(tr_engine.paper_broker, "get_quote", new=AsyncMock(return_value=fresh_q)),
+            patch.object(tr_engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=[])),
+            patch("app.strategy.engine.get_market_session_status", return_value=closed_session),
+            patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value={"verification_status": "VERIFIED_NONE", "disclosures": []})),
+            patch("app.strategy.engine.send_telegram", side_effect=fake_send_telegram),
+        ):
+            a1 = await tr_engine.monitor_positions(db, mode="paper")
+            a2 = await tr_engine.monitor_positions(db, mode="paper")
+
+        orders = (
+            await db.execute(select(OrderJournal).where(OrderJournal.mode == "paper", OrderJournal.symbol == "005930"))
+        ).scalars().all()
+        assert len(orders) == 1
+        assert orders[0].status == "PENDING"
+        assert a1[0]["status"] == "PENDING"
+        assert a2[0]["status"] == "PENDING_EXISTS"
+        assert len(sent_messages) == 1
+        assert "&lt;=" in sent_messages[0]
+        assert "삼성전자&lt;테스트&gt;" in sent_messages[0]
+
+
+@pytest.mark.asyncio
+async def test_toss_broker_tick_size_and_live_order_reconcile(async_session_factory, monkeypatch):
+    """TossBroker 호가 단위 정규화, 멱등성 중복 차단, 체결 동기화(Position/AccountSnapshot)를 검증한다."""
+    from app.brokers.toss import TossBroker, normalize_kr_tick_price
+    from app.config import settings
+
+    assert normalize_kr_tick_price(55_123.0) == 55_100
+    assert normalize_kr_tick_price(15_237.0) == 15_230
+
+    monkeypatch.setattr(settings, "ALLOW_LIVE_TRADING", True)
+    broker = TossBroker()
+    broker.api_key = "test_key"
+    broker.api_secret = "test_secret"
+
+    async def fake_request(db, method, path, operation, **kwargs):
+        if path == "/api/v1/orders" and method == "POST":
+            return {"result": {"orderId": "TOSS-ORD-1"}}
+        if path == "/api/v1/orders" and method == "GET":
+            return {
+                "result": [
+                    {
+                        "orderId": "TOSS-ORD-1",
+                        "status": "FILLED",
+                        "filledQuantity": "2",
+                        "filledPrice": "55100",
+                    }
+                ]
+            }
+        if path == "/api/v1/buying-power":
+            return {"result": {"cashBuyingPower": "100000"}}
+        if path == "/api/v1/holdings":
+            return {"result": {"marketValue": "110200"}}
+        return None
+
+    async with async_session_factory() as db:
+        with patch.object(broker, "_request", side_effect=fake_request):
+            r1 = await broker.place_order(
+                db, "005930", "삼성전자", "BUY", 2, price=55_123.0, idempotency_key="live-idem-1"
+            )
+            r2 = await broker.place_order(
+                db, "005930", "삼성전자", "BUY", 2, price=55_123.0, idempotency_key="live-idem-1"
+            )
+            assert r1.status == "PENDING"
+            assert r1.filled_price == 55_100.0
+            assert r2.order_id == r1.order_id
+
+            reconciled = await broker.reconcile_live_orders(db)
+            assert reconciled == 1
+            pos = (await db.execute(select(Position).where(Position.mode == "live", Position.symbol == "005930"))).scalar_one()
+            assert pos.quantity == 2
+            assert pos.avg_price == 55_100.0
+
+            bal = await broker.get_balance(db)
+            assert bal["total_equity_krw"] == 210_200.0
+            assert "daily_pnl_pct" in bal
+            assert "circuit_breaker_triggered" in bal

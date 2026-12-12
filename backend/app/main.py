@@ -50,7 +50,7 @@ async def _job_prune_system_logs():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    settings.validate_security_guard()
+    settings.validate_runtime_bind_security()
     await init_db()
     async with AsyncSessionLocal() as db:
         await ensure_defaults(db)

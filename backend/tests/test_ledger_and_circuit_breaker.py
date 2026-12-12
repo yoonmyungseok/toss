@@ -214,3 +214,236 @@ async def test_idempotency_key_blocks_duplicate_order_on_temp_sqlite(async_sessi
             )
         ).scalar_one()
         assert order_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_scan_and_trade_reevaluates_held_positions_and_triggers_sticky_cb(async_session_factory):
+    """저장된 보유 가격이 정상(+0.5%)이어도 최신 시세가 -6% 하락이면 일반 신규 매수를 차단하고 당일 Sticky 서킷브레이커를 유지합니다."""
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock, patch
+
+    from app.brokers.base import QuoteData
+    from app.models.trading import AccountSnapshot, Position
+    from app.services.runtime_config import ensure_defaults, get_runtime_config, update_runtime_config
+    from app.strategy.engine import TradingEngine
+
+    now_utc = datetime.now(timezone.utc)
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        cfg = await get_runtime_config(db)
+        cfg["universe"]["markets"] = ["KR"]
+        cfg["risk"]["daily_loss_limit_pct"] = -5.0
+        await update_runtime_config(db, cfg)
+
+        paper = PaperBroker()
+        await paper._ensure_ledger(db, now=now_utc)
+        buy_res = await paper.place_order(
+            db,
+            symbol="005930",
+            name="삼성전자",
+            side="BUY",
+            quantity=5,
+            price=10_000.0,
+            market="KR",
+            idempotency_key="held-reeval-buy",
+        )
+        assert buy_res.status == "FILLED"
+
+        # 저장된 Position.current_price를 일시적 상승 가격(10,100원)으로 유지
+        pos = (await db.execute(select(Position).where(Position.symbol == "005930"))).scalar_one()
+        pos.current_price = 10_100.0
+        await db.commit()
+
+        engine = TradingEngine()
+        engine.cached_regime = {"regime": "NEUTRAL"}
+        engine.cached_macro = {"summary": "test"}
+        engine.paper_broker.last_success_at = now_utc
+
+        drop_quote = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=8_800.0,  # -6,000원 평가손 -> -6.0% <= -5.0%
+            change_pct=-12.0,
+            volume=100_000,
+            trading_value=880_000_000.0,
+            high=10_000.0,
+            low=8_700.0,
+            open_price=10_000.0,
+            source="mock",
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
+        )
+        with (
+            patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=drop_quote)),
+            patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
+            patch.object(engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
+            patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
+        ):
+            res = await engine.run_scan_and_trade(db, force_ignore_hours=True)
+
+        assert res["executed"] is False
+        assert res["safety"]["new_buy_allowed"] is False
+        assert res["safety"]["daily_pnl_pct"] <= -5.0
+        snap = (await db.execute(select(AccountSnapshot).order_by(AccountSnapshot.id.desc()).limit(1))).scalar_one()
+        assert snap.circuit_breaker_triggered is True
+
+    # 재시작 후 시세가 회복되어도 당일 Sticky 서킷브레이커가 유지됨
+    async with async_session_factory() as db2:
+        engine2 = TradingEngine()
+        engine2.cached_regime = {"regime": "NEUTRAL"}
+        engine2.cached_macro = {"summary": "test"}
+        engine2.paper_broker.last_success_at = datetime.now(timezone.utc)
+        recover_quote = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=10_200.0,
+            change_pct=2.0,
+            volume=100_000,
+            trading_value=1_020_000_000.0,
+            high=10_200.0,
+            low=9_900.0,
+            open_price=10_000.0,
+            source="mock",
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
+        )
+        with (
+            patch.object(engine2.paper_broker, "get_quote", new=AsyncMock(return_value=recover_quote)),
+            patch.object(engine2.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
+            patch.object(engine2.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
+            patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
+        ):
+            res2 = await engine2.run_scan_and_trade(db2, force_ignore_hours=True)
+
+        assert res2["executed"] is False
+        assert res2["safety"]["new_buy_allowed"] is False
+        assert any("서킷브레이커" in r for r in res2["safety"]["block_reasons"])
+
+
+@pytest.mark.asyncio
+async def test_run_scan_and_trade_holds_new_buys_when_held_quote_missing(async_session_factory):
+    """보유 종목 시세를 확인할 수 없으면(누락/노후화) 신규 매수를 보류하고 사유를 기록합니다."""
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, patch
+
+    from app.models.trading import SystemLog
+    from app.services.runtime_config import ensure_defaults
+    from app.strategy.engine import TradingEngine
+
+    now_utc = datetime.now(timezone.utc)
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        paper = PaperBroker()
+        await paper._ensure_ledger(db, now=now_utc)
+        buy_res = await paper.place_order(
+            db, "005930", "삼성전자", "BUY", 2, 10_000.0, market="KR", idempotency_key="held-missing-quote"
+        )
+        assert buy_res.status == "FILLED"
+
+        engine = TradingEngine()
+        engine.cached_regime = {"regime": "NEUTRAL"}
+        engine.cached_macro = {"summary": "test"}
+        engine.paper_broker.last_success_at = now_utc
+
+        empty_universe = {
+            "total_discovered": 0,
+            "scope_limited": False,
+            "limitation_reason": "",
+            "data_source": "mock",
+            "fetched_at": now_utc.isoformat(),
+            "items": [],
+        }
+        with (
+            patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=None)),
+            patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
+            patch.object(engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
+            patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
+            patch("app.strategy.engine.scan_market_universe", new=AsyncMock(return_value=empty_universe)),
+        ):
+            res = await engine.run_scan_and_trade(db, force_ignore_hours=True)
+
+        assert res["safety"]["new_buy_allowed"] is False
+        assert any("보유 종목(005930)" in r for r in res["safety"]["block_reasons"])
+        logs = (
+            await db.execute(select(SystemLog).where(SystemLog.module == "risk_guard"))
+        ).scalars().all()
+        assert any("일일 손익 확정 불가" in log.message for log in logs)
+
+
+@pytest.mark.asyncio
+async def test_held_positions_daily_loss_boundary_exact_minus_5_pct(async_session_factory):
+    """보유 종목 최신 평가액이 정확히 -5.0% 경계에 도달하면 차단되고 -4.9%는 허용됨을 검증합니다."""
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, patch
+
+    from app.brokers.base import QuoteData
+    from app.services.runtime_config import ensure_defaults
+    from app.strategy.risk import evaluate_safety_status
+
+    now_utc = datetime.now(timezone.utc)
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        paper = PaperBroker()
+        await paper._ensure_ledger(db, now=now_utc)
+        # 초기 자산 100,000원 -> 10,000원 x 5주 매수 (수수료 7원 포함)
+        buy_res = await paper.place_order(
+            db, "005930", "삼성전자", "BUY", 5, 10_000.0, market="KR", idempotency_key="boundary-buy"
+        )
+        assert buy_res.status == "FILLED"
+
+        # 5주 * 9,000원 = 45,000원 + 현금 49,993원 = 94,993원 -> -5.01% (<= -5.0% 차단)
+        q_hit = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=9_000.0,
+            change_pct=-10.0,
+            volume=10_000,
+            trading_value=90_000_000.0,
+            high=9_100.0,
+            low=8_900.0,
+            open_price=9_000.0,
+            source="mock",
+            fetched_at=now_utc,
+            quote_timestamp=now_utc,
+        )
+        with patch.object(paper, "get_quote", new=AsyncMock(return_value=q_hit)):
+            eval_hit = await paper.evaluate_held_positions_realtime_pnl(db, now=now_utc)
+        assert eval_hit["uncertain_reason"] == ""
+        assert eval_hit["daily_pnl_pct"] <= -5.0
+        bal_hit = await paper.get_balance(db)
+        safety_hit = evaluate_safety_status(
+            {"new_buy_enabled": True, "risk": {"daily_loss_limit_pct": -5.0, "max_positions": 3}},
+            bal_hit,
+            1,
+            True,
+            ignore_market_hours=True,
+        )
+        assert safety_hit["new_buy_allowed"] is False
+
+        # 5주 * 9,020원 = 45,100원 + 현금 49,993원 = 95,093원 -> -4.91% (> -5.0% 허용)
+        q_ok = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=9_020.0,
+            change_pct=-9.8,
+            volume=10_000,
+            trading_value=90_200_000.0,
+            high=9_100.0,
+            low=9_000.0,
+            open_price=9_020.0,
+            source="mock",
+            fetched_at=now_utc,
+            quote_timestamp=now_utc,
+        )
+        with patch.object(paper, "get_quote", new=AsyncMock(return_value=q_ok)):
+            eval_ok = await paper.evaluate_held_positions_realtime_pnl(db, now=now_utc)
+        assert eval_ok["daily_pnl_pct"] > -5.0
+        bal_ok = await paper.get_balance(db)
+        safety_ok = evaluate_safety_status(
+            {"new_buy_enabled": True, "risk": {"daily_loss_limit_pct": -5.0, "max_positions": 3}},
+            bal_ok,
+            1,
+            True,
+            ignore_market_hours=True,
+        )
+        assert safety_ok["new_buy_allowed"] is True
