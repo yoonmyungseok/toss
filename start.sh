@@ -1,0 +1,52 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PID_FILE="$ROOT_DIR/.toss_trader.pid"
+LOG_DIR="$ROOT_DIR/logs"
+LOG_FILE="$LOG_DIR/trader.log"
+
+mkdir -p "$LOG_DIR"
+
+if [[ -f "$PID_FILE" ]]; then
+  OLD_PID="$(cat "$PID_FILE")"
+  if kill -0 "$OLD_PID" 2>/dev/null; then
+    echo "⚠️  이미 실행 중입니다 (PID: $OLD_PID). 재시작하려면 ./restart.sh 를 사용하세요."
+    exit 0
+  else
+    rm -f "$PID_FILE"
+  fi
+fi
+
+if [[ "${1:-}" != "--no-build" ]]; then
+  echo "▶ 프론트엔드 프로덕션 빌드 중..."
+  cd "$ROOT_DIR/frontend"
+  npm run build
+fi
+
+echo "▶ 백엔드 + 대시보드 프로덕션 서버 백그라운드 기동 중..."
+cd "$ROOT_DIR/backend"
+HOST="${HOST:-}"
+PORT="${PORT:-}"
+if [[ -z "$HOST" && -f "$ROOT_DIR/backend/.env" ]]; then
+  HOST="$(grep -E '^HOST=' "$ROOT_DIR/backend/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"'\''' || true)"
+fi
+if [[ -z "$PORT" && -f "$ROOT_DIR/backend/.env" ]]; then
+  PORT="$(grep -E '^PORT=' "$ROOT_DIR/backend/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"'\''' || true)"
+fi
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8000}"
+nohup .venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT" --workers 1 >> "$LOG_FILE" 2>&1 &
+NEW_PID=$!
+echo "$NEW_PID" > "$PID_FILE"
+
+sleep 2
+if kill -0 "$NEW_PID" 2>/dev/null; then
+  echo "✅ 기동 완료 (PID: $NEW_PID)"
+  echo "   - 대시보드: http://localhost:$PORT"
+  echo "   - 로그 확인: tail -f $LOG_FILE"
+else
+  echo "❌ 기동 실패. 로그를 확인하세요: $LOG_FILE"
+  rm -f "$PID_FILE"
+  exit 1
+fi

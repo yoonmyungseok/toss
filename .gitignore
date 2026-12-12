@@ -1,0 +1,57 @@
+# ==============================================================================
+# Toss Securities AI Auto-Trading (.gitignore)
+# ==============================================================================
+
+# --- Secrets & Environment Variables ---
+# API 키, 시크릿, 텔레그램 토큰, 인증 토큰 등이 담긴 .env 파일 제외 (템플릿 .env.example은 유지)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Database & Backups ---
+# SQLite 운영 DB 및 WAL/SHM 임시 파일, 백업 디렉토리
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+backups/
+
+# --- Runtime Logs, PID & Cached Data ---
+# 실행 로그, 백그라운드 PID 파일, 런타임 생성 캐시/텔레메트리
+logs/
+*.log
+.doc-watch.log
+*.pid
+.toss_trader.pid
+backend/data/
+
+# --- Python / Backend ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Node.js / Frontend ---
+node_modules/
+frontend/dist/
+dist/
+*.tsbuildinfo
+.vite/
+
+# --- OS & IDE ---
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo

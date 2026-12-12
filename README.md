@@ -1,0 +1,132 @@
+# 토스증권 국내 주식 AI 자동매매 시스템
+
+국내 정규장(`09:00 ~ 15:30 KST`)을 대상으로 **Gemini + 로컬 Ollama(`qwen3.5:9b`)**를 조합한 스윙 및 뉴스/공시 기반 AI 자동매매 백엔드와 관제 대시보드입니다.
+
+---
+
+## 1. 주요 특징 및 아키텍처
+
+- **운용 범위 (모의 운용 전용)**: 현재 시스템은 모의 운용(`TRADING_MODE=paper`, `ALLOW_LIVE_TRADING=False`) 전용으로 구성되어 있습니다. 국내 주식(`KOSPI`·`KOSDAQ`, 초기 자금 `100,000원` 기준) 및 미국 주식(`NYSE`·`NASDAQ`·`AMEX`, 초기 자금 `$100.0` 기준)을 분리 원장으로 모의 스윙 운용하며, 한국 정규장(`09:00~15:30 KST`) 및 미국 정규장(`09:30~16:00 ET`, 서머타임 자동 반영)·휴장일을 준수합니다.
+- **실주문 구조적 차단 및 실거래 전환 선행 조건**: `ALLOW_LIVE_TRADING=False` 기본값 하에 `PaperBroker`, `TossBroker.place_order`, `runtime_config` API/프리셋 경로에서 실주문 API 호출 및 `live` 모드 전환을 구조적으로 차단합니다. 실거래 전환을 위해서는 (1) 사용자 명시적 승인, (2) `ALLOW_LIVE_TRADING=true` 설정, (3) 토스증권 Open API 실계좌·키 및 호가/주문 스펙 검증, (4) 모의 운용·백테스트 검증 완료가 선행되어야 합니다.
+- **정량 스윙 + Gemini 설명 분리**: 종목 순위·매매·수량은 정량 탐색기(`screener.py`)와 리스크 엔진(`risk.py`)이 결정하며, Gemini는 선정 후보에 대한 초보자용 한국어 설명(선정 이유·위험 요인·뉴스/공시 출처·정보 부족 사항)만 담당합니다.
+- **조사 및 설계 문서**: [docs/TOSS_API_SURVEY.md](docs/TOSS_API_SURVEY.md), [docs/DESIGN_AND_PLAN.md](docs/DESIGN_AND_PLAN.md)
+- **모의/실전 통합 파이프라인**: `PaperBroker`(모의투자)와 `TossBroker`(토스증권 Open API 실전투자)가 동일한 전략·AI·리스크 엔진을 공유합니다.
+- **2단계 AI 역할 분담 (`requests` 기반 하이브리드 클라이언트)**:
+  - **Gemini**: 1차 후보 스크리닝, 시황 요약 및 일봉 기술적 지표·뉴스·시장 레짐 기반 최종 매매 의사결정 (**Fail-Closed** — 95% RPD 안전선, PT 자정 리셋, 쿨다운 가드)
+  - **Ollama (`qwen3.5:9b`)**: 매매 크리티컬 패스에서 분리된 Read-Only Observer — 전역 추론 직렬화(`threading.Lock`), `/api/tags` 60s 헬스 캐시, `num_ctx` 제한, `<think>` 정제 적용 하에 백그라운드 요약 및 보고서 폴백 전담
+- **리스크 관리 (Safety Guard)**:
+  - 일일 누적 손실 **`-5%`** 도달 시 당일 신규 매수 전면 중단 (DB 영속 Sticky Circuit Breaker)
+  - 종목당 손절 **`-5%`** 고정 손절 / 트레일링 익절(**`+7%`** 활성화 → 고점 대비 **`-2.5%`** 하락 시 익절)
+  - 기업행위·거래정지 가드(`_inspect_corporate_action_guard`, `inspect_recent_disclosures`): OpenDART 분할·합병·감자·상장폐지 공시 및 `trading_suspended` 감지 시 신규 매수 차단 및 자동 손절 보류(미설정·조회 실패·매핑 누락·수집 범위 초과 상태 및 제목 기반 점검 한계 구분 표시)
+  - 대기 주문 안전장치 재검증(`reconcile_pending_orders`, `PENDING_ORDER_POLICY`): `PENDING`·`PARTIAL` 주문 체결 직전 매수 중지·일일 손실 한도·시장 시간·시세 유효성·거래정지·기업행위를 재평가해 매수/매도 정책에 따라 유지 또는 취소
+  - 일봉 품질 검증(`validate_and_normalize_daily_candles`) 및 체결 시점 분리: 장중 미확정 일봉 제외·최신성 검증 후 확정 일봉만 전략에 사용하며, 후보 선정 일봉 종가와 장중 모의 체결 기준가 분리·장외 자동/긴급 매도 `PENDING` 보류 적용
+  - `ExecutionCoordinator`(`asyncio.Lock`) 실행 직렬화, 개별 종목 `stale_quote_seconds` 검증, `idempotency_key` 기반 중복 체결 방지
+- **로컬 바인딩 및 인증 Fail-Closed**: `HOST=127.0.0.1` 기본 바인딩, `HOST=0.0.0.0` 외부 노출 시 `DASHBOARD_AUTH_TOKEN` 미설정이면 기동 차단(Bearer `/api/*` 및 `/ws/live` 보호)
+- **텔레그램 실시간 알림**: 체결, 손절/트레일링 익절, 일일 한도 차단, 긴급 매도 알림 전송
+
+---
+
+## 2. 프로젝트 구조
+
+```text
+toss/
+├── AGENTS.md                    # 에이전트 상시 규칙 및 문서 동기화 원칙
+├── .agents/skills/              # 작업별 온디맨드 스킬 (전략수정, 대시보드, 토스API)
+├── backend/
+│   ├── app/
+│   │   ├── main.py              # FastAPI 앱, APScheduler 정규장 스케줄, WebSocket
+│   │   ├── config.py            # 환경변수 설정
+│   │   ├── database.py          # SQLite WAL 비동기 DB 연결 및 레거시 스키마 마이그레이션
+│   │   ├── models/              # 주문, 포지션, 판단기록, 텔레메트리, 보고서 ORM
+│   │   ├── brokers/             # PaperBroker(모의, KRW/USD 분리·멱등성), TossBroker(실전/읽기전용)
+│   │   ├── ai/                  # requests 기반 Gemini(Fail-Closed)·Ollama 클라이언트, 텔레메트리, AIRouter
+│   │   ├── services/            # 런타임 설정/스키마 검증(runtime_config), 민감정보 마스킹(security)
+│   │   ├── strategy/            # 지표, 리스크 가드, 실행 코디네이터, 시장일정, 탐색기, 매매 엔진, 백테스트
+│   │   ├── collectors/          # 시세/뉴스 수집(market_data), OpenDART 공시 수집(opendart)
+│   │   ├── notifications/       # 텔레그램 알림
+│   │   └── api/                 # 대시보드 REST API 라우터
+│   ├── tests/                   # 단위·통합·동시성 테스트 (conftest, test_core, test_ai_providers, test_api_auth_and_validation, test_coordinator_and_schedule, test_corporate_action_guard, test_db_fixture_smoke, test_db_migration, test_integrations, test_ledger_and_circuit_breaker, test_paper_safety_and_quality, test_safety_and_swing)
+│   ├── requirements.txt
+│   └── .env.example
+├── docs/
+│   ├── DESIGN_AND_PLAN.md       # 설계 원칙 및 구현 계획
+│   └── TOSS_API_SURVEY.md       # 토스증권 Open API 조사 기록
+├── scripts/
+│   └── backup_db.sh             # sqlite3 .backup 기반 운영 DB 타임스탬프 백업 스크립트
+└── frontend/
+    ├── src/
+    │   ├── App.tsx              # 모드 전환 헤더 및 4개 관제 탭
+    │   ├── api/client.ts        # 백엔드 API 클라이언트 (Bearer 토큰 지원)
+    │   ├── types/api.ts         # 대시보드 TypeScript API 타입 정의
+    │   └── components/          # 실시간 관제, 원격제어·설정, 전략분석·백테스트, 보고서, 긴급매도 모달, 텔레메트리 패널
+    └── package.json
+```
+
+---
+
+## 3. 설치 및 실행 방법
+
+### 3.1 환경변수 설정
+```bash
+cd backend
+cp .env.example .env
+```
+`backend/.env` 파일에 아래 값을 입력합니다.
+- `TRADING_MODE`, `ALLOW_LIVE_TRADING`: 운용 모드 및 실거래 허용 플래그 (기본 `paper`, `false` — `false`일 때 실주문 API 구조적 차단)
+- `INITIAL_CAPITAL_KRW`, `INITIAL_CAPITAL_USD`: 모의 운용 초기 원화/달러 자금 (기본 `100000`, `100.0`)
+- `TOSS_API_KEY`, `TOSS_API_SECRET`, `TOSS_API_BASE_URL`, `TOSS_WS_URL`: 토스증권 Open API OAuth2 Client Credentials 키 및 엔드포인트
+- `GEMINI_API_KEY`, `GEMINI_MODEL`: Gemini AI API 키 및 모델명 (기본 `gemini-3.5-flash-lite`)
+- `DART_API_KEY`: OpenDART 공시 조회 API 키 (선택, 설정 시 종목별 최근 공시를 설명·기업행위 가드·리포트에 자동 반영)
+- `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `LOCAL_LLM_ENABLED`, `LOCAL_LLM_TIMEOUT_SEC`, `LOCAL_LLM_NUM_CTX`, `LOCAL_LLM_KEEP_ALIVE`: 로컬 Ollama 설정 (기본 `http://localhost:11434`, `qwen3.5:9b`, `num_ctx=8192`)
+- `ANALYSIS_24H_PREFER_LOCAL_LLM`, `AI_TELEMETRY_DIR`: 24h 리포트 우선순위 및 일일 AI 텔레메트리 JSON 저장 경로
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`: 텔레그램 알림용 (선택)
+- `DATABASE_URL`, `HOST`, `PORT`, `DASHBOARD_AUTH_TOKEN`, `CORS_ORIGINS`: SQLite 경로, 서버 바인딩 호스트(기본 `127.0.0.1` 로컬 전용, 포트 `8000`) 및 원격 제어용 Bearer 인증 토큰 (`HOST=0.0.0.0` 설정 시 `DASHBOARD_AUTH_TOKEN`이 비어 있으면 기동 차단 — Fail-Closed, `/api/*` 및 `/ws/live` 보호)
+
+### 3.2 프로덕션 모드 실행 (Mac mini 상시 구동 권장)
+프론트엔드를 정적 번들로 빌드한 뒤, FastAPI 서버가 백엔드 API와 대시보드(`frontend/dist`)를 단일 포트(`8000`)에서 백그라운드로 서빙합니다.
+
+```bash
+chmod +x start.sh stop.sh restart.sh
+
+# 시작 (프론트엔드 빌드 + 백엔드 백그라운드 실행)
+./start.sh
+
+# 종료
+./stop.sh
+
+# 재시작 (프론트엔드 재빌드 생략 시: ./restart.sh --no-build)
+./restart.sh
+```
+- **대시보드 접속**: `http://localhost:8000` (먼저 **모의투자(Paper)** 모드에서 검증 권장)
+- **로그 확인**: `tail -f logs/trader.log`
+- *(참고: `APScheduler` 중복 실행을 막기 위해 `start.sh`는 `--workers 1`을 유지합니다.)*
+
+### 3.3 개발(Dev) 모드 실행 (코드 수정 시)
+```bash
+# 터미널 1: 백엔드 (Hot Reload, 기본 로컬 전용)
+cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+
+# 터미널 2: 프론트엔드 (Vite Dev Server - http://localhost:5173)
+cd frontend && npm run dev
+```
+
+---
+
+## 4. 테스트 및 빌드 검증
+
+```bash
+# 백엔드 단위/통합 테스트 (`tmp_path` 임시 파일 SQLite fixture 포함)
+cd backend && PYTHONPATH=. .venv/bin/pytest -v
+
+# 운영 DB 안전 백업 (`sqlite3 .backup` -> backups/toss_trader_YYYYMMDD_HHMMSS.db)
+./scripts/backup_db.sh
+
+# 프론트엔드 타입 체크 및 프로덕션 빌드
+cd frontend && npm run build
+```
+
+---
+
+## 5. 유지보수 및 확장 가이드
+- 본 프로젝트는 `AGENTS.md`와 `.agents/skills/*/SKILL.md`를 통해 에이전트 작업 규칙을 관리합니다.
+- 기능을 **추가 · 수정 · 삭제**할 때는 관련 코드뿐만 아니라 `AGENTS.md`, 해당 `SKILL.md`, 그리고 이 `README.md`를 함께 최신화해야 합니다.
