@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.paper import PENDING_ORDER_POLICY
@@ -1055,15 +1055,23 @@ async def generate_reports(req: ReportGenReq, db: AsyncSession = Depends(get_db)
 async def list_logs(
     level: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(SystemLog).order_by(SystemLog.id.desc()).limit(100)
+    stmt = select(SystemLog)
     if level:
         stmt = stmt.where(SystemLog.level == level.upper())
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                SystemLog.message.ilike(pattern),
+                SystemLog.details.ilike(pattern),
+                SystemLog.module.ilike(pattern),
+            )
+        )
+    stmt = stmt.order_by(SystemLog.id.desc()).limit(limit)
     rows = (await db.execute(stmt)).scalars().all()
-    if q:
-        q_low = q.lower()
-        rows = [r for r in rows if q_low in r.message.lower() or q_low in r.details.lower() or q_low in r.module.lower()]
     return [
         {
             "id": r.id,

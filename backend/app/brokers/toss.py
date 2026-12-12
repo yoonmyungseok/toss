@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -14,6 +15,8 @@ from app.brokers.base import BrokerInterface, OrderResult, QuoteData
 from app.config import settings
 from app.models.trading import AITelemetry, OrderJournal
 from app.services.security import sanitize_text_for_logs
+
+logger = logging.getLogger("toss_trader.toss")
 
 
 def _extract_decimal(value: Any, default: float = 0.0) -> float:
@@ -158,12 +161,14 @@ class TossBroker(BrokerInterface):
                 err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 self.api_errors_today += 1
                 self.last_error = err_msg
+                logger.warning("토스 OAuth2 토큰 발급 실패: %s", sanitize_text_for_logs(err_msg))
                 await self._record_telemetry(db, "oauth2_token", latency_ms, False, err_msg)
                 return None
             except Exception as exc:
                 latency_ms = (time.perf_counter() - start) * 1000.0
                 self.api_errors_today += 1
                 self.last_error = str(exc)
+                logger.warning("토스 OAuth2 토큰 발급 예외: %s", sanitize_text_for_logs(str(exc)))
                 await self._record_telemetry(db, "oauth2_token", latency_ms, False, str(exc))
                 return None
 
@@ -249,6 +254,7 @@ class TossBroker(BrokerInterface):
                 if resp.status_code == 429 and attempt == 0:
                     need_refresh = False
                     retry_after = min(3.0, max(0.5, float(resp.headers.get("Retry-After", "1.0") or 1.0)))
+                    logger.warning("토스 API 429 Rate Limit (%s): %.1fs 대기 후 재시도", operation, retry_after)
                     await self._record_telemetry(
                         db, operation, latency_ms, False, f"HTTP 429: 호출 제한, {retry_after:.1f}s 대기 후 재시도"
                     )

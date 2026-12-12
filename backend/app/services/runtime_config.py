@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -15,6 +16,7 @@ from app.models.trading import (
     SettingPreset,
     SystemLog,
 )
+from app.services.security import sanitize_text_for_logs
 
 py_logger = logging.getLogger("toss_trader")
 
@@ -116,6 +118,16 @@ DEFAULT_PRESETS = [
 ]
 
 
+_LOG_LEVEL_METHODS = {
+    "DEBUG": "debug",
+    "INFO": "info",
+    "WARN": "warning",
+    "WARNING": "warning",
+    "ERROR": "error",
+    "CRITICAL": "critical",
+}
+
+
 async def log_system(
     db: AsyncSession,
     level: str,
@@ -123,10 +135,40 @@ async def log_system(
     message: str,
     details: str = "",
 ) -> None:
-    entry = SystemLog(level=level.upper(), module=module, message=message, details=details)
-    db.add(entry)
+    normalized_level = (level or "INFO").strip().upper()
+    clean_message = sanitize_text_for_logs(message)
+    clean_details = sanitize_text_for_logs(details)
+
+    method_name = _LOG_LEVEL_METHODS.get(normalized_level, "info")
+    log_fn = getattr(py_logger, method_name, py_logger.info)
+    suffix = f" {clean_details}" if clean_details else ""
+    log_fn(f"[{module}] {clean_message}{suffix}")
+
+    entry = SystemLog(level=normalized_level, module=module, message=clean_message, details=clean_details)
+    try:
+        db.add(entry)
+        await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        py_logger.exception(f"[log_system] SystemLog DB 기록 실패 (module={module}, level={normalized_level})")
+
+
+async def prune_old_system_logs(
+    db: AsyncSession,
+    retention_days: Optional[int] = None,
+) -> int:
+    """보관 기간이 지난 SystemLog 레코드를 정리하고 삭제 건수를 반환합니다."""
+    keep_days = max(1, int(retention_days if retention_days is not None else settings.SYSTEM_LOG_RETENTION_DAYS))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+    result = await db.execute(delete(SystemLog).where(SystemLog.created_at < cutoff))
     await db.commit()
-    getattr(py_logger, level.lower(), py_logger.info)(f"[{module}] {message} {details}")
+    deleted = int(result.rowcount or 0)
+    if deleted > 0:
+        py_logger.info("오래된 SystemLog %d건 정리 완료 (기준: %d일 이전)", deleted, keep_days)
+    return deleted
 
 
 async def ensure_defaults(db: AsyncSession) -> None:

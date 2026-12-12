@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import List
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -55,6 +56,13 @@ class Settings(BaseSettings):
     DASHBOARD_AUTH_TOKEN: str = ""
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    # Logging & Retention
+    LOG_DIR: str = ""
+    LOG_LEVEL: str = "INFO"
+    LOG_BACKUP_DAYS: int = 30
+    LOG_TO_CONSOLE: bool = True
+    SYSTEM_LOG_RETENTION_DAYS: int = 90
+
     @model_validator(mode="after")
     def validate_security_guard(self) -> "Settings":
         host = (self.HOST or "").strip()
@@ -68,6 +76,14 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> List[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def resolved_log_dir(self) -> Path:
+        raw = (self.LOG_DIR or "").strip()
+        if raw:
+            p = Path(raw)
+            return p if p.is_absolute() else (Path(__file__).resolve().parents[2] / p).resolve()
+        return Path(__file__).resolve().parents[2] / "logs"
 
 
 settings = Settings()

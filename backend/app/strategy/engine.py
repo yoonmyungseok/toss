@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, time, timezone
 from typing import Any, Dict, List, Optional
 
@@ -33,6 +34,8 @@ from app.models.trading import (
 )
 from app.notifications.telegram import get_telegram_health, send_telegram
 from app.services.runtime_config import get_runtime_config, log_system, update_runtime_config
+
+logger = logging.getLogger("toss_trader.engine")
 from app.strategy.backtest import run_split_backtest
 from app.strategy.indicators import compute_indicators, validate_and_normalize_daily_candles
 

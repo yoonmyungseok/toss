@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, time, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.strategy.market_hours import KST, get_market_session_status
+
+logger = logging.getLogger("toss_trader.risk")
 
 
 def get_kst_now() -> datetime:
@@ -84,6 +87,9 @@ def evaluate_safety_status(
         time_ok, time_reason = is_new_buy_time_allowed(now, toss_calendar=toss_calendar)
         if not time_ok:
             reasons.append(time_reason)
+
+    if reasons:
+        logger.info("신규 매수 차단 사유 (%d건): %s", len(reasons), "; ".join(reasons))
 
     return {
         "new_buy_allowed": len(reasons) == 0,

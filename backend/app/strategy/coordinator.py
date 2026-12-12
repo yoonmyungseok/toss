@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.strategy.engine import TradingEngine, trading_engine
+
+logger = logging.getLogger("toss_trader.coordinator")
 
 
 class ExecutionCoordinator:
@@ -41,7 +44,18 @@ class ExecutionCoordinator:
         force_ignore_hours: bool = False,
     ) -> Dict[str, Any]:
         async with self._get_lock():
-            return await self._engine.run_scan_and_trade(db, force_ignore_hours=force_ignore_hours)
+            logger.info("스캔 및 매매 실행 시작 (force_ignore_hours=%s)", force_ignore_hours)
+            try:
+                result = await self._engine.run_scan_and_trade(db, force_ignore_hours=force_ignore_hours)
+                logger.info(
+                    "스캔 및 매매 실행 완료 (executed=%s, candidates=%s)",
+                    len(result.get("executed_orders", [])) if isinstance(result, dict) else "?",
+                    len(result.get("candidates", [])) if isinstance(result, dict) else "?",
+                )
+                return result
+            except Exception:
+                logger.exception("스캔 및 매매 실행 중 예외 발생")
+                raise
 
     async def monitor_positions(
         self,
@@ -49,7 +63,15 @@ class ExecutionCoordinator:
         mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         async with self._get_lock():
-            return await self._engine.monitor_positions(db, mode=mode)
+            logger.debug("포지션 모니터링 시작 (mode=%s)", mode)
+            try:
+                events = await self._engine.monitor_positions(db, mode=mode)
+                if events:
+                    logger.info("포지션 모니터링 이벤트 발생 (%d건, mode=%s)", len(events), mode)
+                return events
+            except Exception:
+                logger.exception("포지션 모니터링 중 예외 발생 (mode=%s)", mode)
+                raise
 
     async def emergency_liquidate_all(
         self,
@@ -57,7 +79,14 @@ class ExecutionCoordinator:
         mode: str,
     ) -> Dict[str, Any]:
         async with self._get_lock():
-            return await self._engine.emergency_liquidate_all(db, mode)
+            logger.warning("긴급 일괄 청산 실행 시작 (mode=%s)", mode)
+            try:
+                result = await self._engine.emergency_liquidate_all(db, mode)
+                logger.warning("긴급 일괄 청산 실행 완료 (mode=%s, result=%s)", mode, result)
+                return result
+            except Exception:
+                logger.exception("긴급 일괄 청산 중 예외 발생 (mode=%s)", mode)
+                raise
 
 
 execution_coordinator = ExecutionCoordinator(trading_engine)

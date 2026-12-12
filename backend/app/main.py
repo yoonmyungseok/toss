@@ -15,11 +15,12 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import is_valid_dashboard_token, router as api_router
 from app.config import settings
 from app.database import AsyncSessionLocal, init_db
-from app.services.runtime_config import ensure_defaults, log_system
+from app.logging_config import setup_logging
+from app.services.runtime_config import ensure_defaults, log_system, prune_old_system_logs
 from app.strategy.coordinator import execution_coordinator
 from app.strategy.engine import trading_engine
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+setup_logging()
 scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
 
 
@@ -42,6 +43,11 @@ async def _job_daily_reports():
         await trading_engine.generate_ollama_reports(db)
 
 
+async def _job_prune_system_logs():
+    async with AsyncSessionLocal() as db:
+        await prune_old_system_logs(db)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.validate_security_guard()
@@ -56,6 +62,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(_job_scan_and_trade, "cron", day_of_week="mon-fri", hour="9-14", minute="5,35")
     scheduler.add_job(_job_scan_and_trade, "cron", day_of_week="mon-fri", hour=15, minute="5")
     scheduler.add_job(_job_daily_reports, "cron", day_of_week="mon-fri", hour=15, minute=45)
+    scheduler.add_job(_job_prune_system_logs, "cron", hour=16, minute=0)
     scheduler.start()
 
     yield

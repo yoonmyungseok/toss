@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import uuid
 from datetime import datetime, time, timezone
@@ -19,6 +20,8 @@ from app.models.trading import AccountSnapshot, OrderJournal, Position
 from app.services.runtime_config import get_runtime_config
 from app.strategy.market_hours import ET, KST, get_cached_market_calendar, get_market_session_status
 from app.strategy.risk import validate_quote_freshness
+
+logger = logging.getLogger("toss_trader.paper")
 
 
 # 대기 주문(PENDING/PARTIAL)의 유지·취소 정책 정의 (API·UI 설명과 동기화)

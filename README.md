@@ -38,6 +38,7 @@ toss/
 │   ├── app/
 │   │   ├── main.py              # FastAPI 앱, APScheduler 정규장 스케줄, WebSocket
 │   │   ├── config.py            # 환경변수 설정
+│   │   ├── logging_config.py    # 일별 로테이션 파일 로거, uvicorn 통합, 노이즈 필터
 │   │   ├── database.py          # SQLite WAL 비동기 DB 연결 및 레거시 스키마 마이그레이션
 │   │   ├── models/              # 주문, 포지션, 판단기록, 텔레메트리, 보고서 ORM
 │   │   ├── brokers/             # PaperBroker(모의, KRW/USD 분리·멱등성), TossBroker(실전/읽기전용)
@@ -83,6 +84,7 @@ cp .env.example .env
 - `ANALYSIS_24H_PREFER_LOCAL_LLM`, `AI_TELEMETRY_DIR`: 24h 리포트 우선순위 및 일일 AI 텔레메트리 JSON 저장 경로
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`: 텔레그램 알림용 (선택)
 - `DATABASE_URL`, `HOST`, `PORT`, `DASHBOARD_AUTH_TOKEN`, `CORS_ORIGINS`: SQLite 경로, 서버 바인딩 호스트(기본 `127.0.0.1` 로컬 전용, 포트 `8000`) 및 원격 제어용 Bearer 인증 토큰 (`HOST=0.0.0.0` 설정 시 `DASHBOARD_AUTH_TOKEN`이 비어 있으면 기동 차단 — Fail-Closed, `/api/*` 및 `/ws/live` 보호)
+- `LOG_DIR`, `LOG_LEVEL`, `LOG_BACKUP_DAYS`, `LOG_TO_CONSOLE`, `SYSTEM_LOG_RETENTION_DAYS`: 일별 로테이션 파일 로그(`logs/trader.log`, 기본 30일 보관) 및 DB `SystemLog` 보관 주기(기본 90일) 설정
 
 ### 3.2 프로덕션 모드 실행 (Mac mini 상시 구동 권장)
 프론트엔드를 정적 번들로 빌드한 뒤, FastAPI 서버가 백엔드 API와 대시보드(`frontend/dist`)를 단일 포트(`8000`)에서 백그라운드로 서빙합니다.
