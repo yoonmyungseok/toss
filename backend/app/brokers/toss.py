@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +32,28 @@ def _extract_decimal(value: Any, default: float = 0.0) -> float:
             if key in value:
                 return _extract_decimal(value[key], default=default)
     return default
+
+
+def _parse_quote_timestamp(raw: Dict[str, Any]) -> Tuple[Optional[datetime], str]:
+    """토스 시세 응답에서 원본 시각 필드를 파싱합니다. 미확인 시 None을 반환합니다."""
+    for key in ("timestamp", "tradedAt", "updatedAt", "quoteTime"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed, f"toss:{key}"
+            except ValueError:
+                continue
+        if isinstance(val, (int, float)) and val > 0:
+            # 밀리초 단위 epoch 추정 방지를 위해 1e12 이상은 ms로 변환
+            sec = float(val) / 1000.0 if float(val) > 1e12 else float(val)
+            try:
+                return datetime.fromtimestamp(sec, tz=timezone.utc), f"toss:{key}"
+            except (OverflowError, OSError, ValueError):
+                continue
+    return None, "unconfirmed"
 
 
 class TossBroker(BrokerInterface):
@@ -271,6 +293,7 @@ class TossBroker(BrokerInterface):
         if price <= 0:
             return None
 
+        quote_ts, ts_source = _parse_quote_timestamp(q)
         return QuoteData(
             symbol=q.get("symbol", symbol),
             name=symbol,
@@ -283,6 +306,10 @@ class TossBroker(BrokerInterface):
             open_price=price,
             source="toss_open_api",
             fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=quote_ts,
+            is_realtime=True,
+            price_basis="realtime",
+            timestamp_source=ts_source,
         )
 
     async def get_daily_candles(

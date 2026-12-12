@@ -153,7 +153,7 @@ async def test_partial_sell_reconcile_updates_pnl_win_loss_weighted_price_and_tr
         fresh_quote = QuoteData(
             symbol="005930", name="삼성전자", price=7_000.0, change_pct=5.0,
             volume=100_000, trading_value=700_000_000.0, high=7_000.0, low=6_800.0,
-            open_price=6_900.0, source="mock", fetched_at=now_kst,
+            open_price=6_900.0, source="mock", fetched_at=now_kst, quote_timestamp=now_kst,
         )
         with (
             patch("app.brokers.paper.get_market_session_status", return_value={"is_holiday": False, "is_regular_open": True}),

@@ -18,6 +18,7 @@ from app.config import settings
 from app.models.trading import AccountSnapshot, OrderJournal, Position
 from app.services.runtime_config import get_runtime_config
 from app.strategy.market_hours import ET, KST, get_cached_market_calendar, get_market_session_status
+from app.strategy.risk import validate_quote_freshness
 
 
 # 대기 주문(PENDING/PARTIAL)의 유지·취소 정책 정의 (API·UI 설명과 동기화)
@@ -31,11 +32,12 @@ PENDING_ORDER_POLICY: Dict[str, Any] = {
     ],
     "buy_hold_conditions": [
         "정규장 개장 전·마감 후·휴장일 또는 체결 가능 시각(eligible_after) 미도래",
-        "실시간 시세 조회 실패·수신 시각 미확인 또는 시세 노후화(Stale)",
+        "실시간 시세 조회 실패·원본 시각(quote_timestamp) 미확인·일봉 종가 폴백 또는 시세 노후화(Stale)",
+        "보유 종목 시세 미확인/노후화로 일일 손실 한도 평가를 확정할 수 없는 경우",
     ],
     "sell_hold_conditions": [
         "정규장 개장 전·마감 후·휴장일 또는 체결 가능 시각(eligible_after) 미도래",
-        "실시간 시세 조회 실패·수신 시각 미확인 또는 시세 노후화(Stale)",
+        "실시간 시세 조회 실패·원본 시각(quote_timestamp) 미확인·일봉 종가 폴백 또는 시세 노후화(Stale)",
         "거래정지 또는 기업행위 감지 시 자동 청산 보류(CORPORATE_ACTION_HOLD)",
     ],
     "sell_cancel_conditions": [
@@ -201,6 +203,16 @@ class PaperBroker(BrokerInterface):
                 last = candles[-1]
                 prev_close = candles[-2]["close"] if len(candles) >= 2 else last["close"]
                 chg_pct = ((last["close"] / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
+                # 미국 일봉 폴백은 실시간 시세가 아닌 일봉 종가이므로 원본 바 시각과 비실시간 성격을 분리 기록합니다.
+                bar_ts: Optional[datetime] = None
+                raw_ts = last.get("timestamp")
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    try:
+                        bar_ts = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                        if bar_ts.tzinfo is None:
+                            bar_ts = bar_ts.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        bar_ts = None
                 self.last_success_at = datetime.now(timezone.utc)
                 self.last_source = "yahoo_finance_fallback"
                 self.last_error = ""
@@ -216,6 +228,10 @@ class PaperBroker(BrokerInterface):
                     open_price=float(last["open"]),
                     source="yahoo_finance_fallback",
                     fetched_at=datetime.now(timezone.utc),
+                    quote_timestamp=bar_ts,
+                    is_realtime=False,
+                    price_basis="daily_close_fallback",
+                    timestamp_source="yahoo_daily_candle_bar" if bar_ts else "unconfirmed",
                 )
             self.last_error = f"미국 종목({symbol}) 시세 조회 실패"
             return None
@@ -233,6 +249,18 @@ class PaperBroker(BrokerInterface):
             price = float(price_str) if price_str else 0.0
             change_pct = float(str(data.get("fluctuationsRatio", "0")).replace(",", ""))
             name = data.get("stockName", symbol)
+            # 네이버 응답의 localTradedAt이 있으면 원본 시세 시각으로 기록하고, 없으면 미확인(None)으로 둡니다.
+            origin_ts: Optional[datetime] = None
+            ts_src = "unconfirmed"
+            raw_local_dt = data.get("localTradedAt")
+            if isinstance(raw_local_dt, str) and raw_local_dt.strip():
+                try:
+                    origin_ts = datetime.fromisoformat(raw_local_dt.strip().replace("Z", "+00:00"))
+                    if origin_ts.tzinfo is None:
+                        origin_ts = origin_ts.replace(tzinfo=KST)
+                    ts_src = "naver:localTradedAt"
+                except ValueError:
+                    origin_ts = None
             self.last_success_at = datetime.now(timezone.utc)
             self.last_source = "naver_finance"
             self.last_error = ""
@@ -248,6 +276,10 @@ class PaperBroker(BrokerInterface):
                 open_price=price,
                 source="naver_finance",
                 fetched_at=datetime.now(timezone.utc),
+                quote_timestamp=origin_ts,
+                is_realtime=True,
+                price_basis="realtime",
+                timestamp_source=ts_src,
             )
         except Exception as exc:
             self.last_error = str(exc)
@@ -395,25 +427,38 @@ class PaperBroker(BrokerInterface):
 
         # 외부 시세 조회는 트랜잭션 밖에서 수행
         base_price = float(price or 0.0)
+        quote_hold_reason = ""
         if not (trading_suspended or market_closed) and base_price <= 0:
             q = await self.get_quote(db, symbol)
-            if not q or q.price <= 0:
-                return OrderResult(
-                    order_id=order_id,
-                    symbol=symbol,
-                    name=name,
-                    side=side_up,
-                    quantity=quantity,
-                    filled_price=0.0,
-                    fee_krw=0.0,
-                    tax_krw=0.0,
-                    realized_pnl_krw=0.0,
-                    status="REJECTED",
-                    message="시세 조회 실패로 가상 주문 거절",
-                )
-            base_price = q.price
-            if not name:
-                name = q.name
+            cfg_now = await get_runtime_config(db)
+            stale_sec = int(cfg_now.get("risk", {}).get("stale_quote_seconds", 900))
+            quote_ok, quote_err = validate_quote_freshness(
+                q,
+                now=datetime.now(timezone.utc),
+                stale_seconds=stale_sec,
+            )
+            if not quote_ok:
+                if side_up == "SELL":
+                    # 매도 주문(긴급 매도 등)은 시세 미확인/노후화 시 가짜 가격으로 체결하지 않고 PENDING으로 안전 보류합니다.
+                    quote_hold_reason = f"시세 미확인/노후화({quote_err})"
+                else:
+                    return OrderResult(
+                        order_id=order_id,
+                        symbol=symbol,
+                        name=name,
+                        side=side_up,
+                        quantity=quantity,
+                        filled_price=0.0,
+                        fee_krw=0.0,
+                        tax_krw=0.0,
+                        realized_pnl_krw=0.0,
+                        status="REJECTED",
+                        message=f"유효한 실시간 시세 미확인으로 가상 매수 거절 ({quote_err})",
+                    )
+            else:
+                base_price = q.price
+                if not name:
+                    name = q.name
 
         await self._begin_immediate(db)
         try:
@@ -442,9 +487,13 @@ class PaperBroker(BrokerInterface):
                         message="중복 주문 이벤트 감지 — 기존 저널 결과 반환(원장 중복 반영 방지)",
                     )
 
-            # 거래정지 또는 휴장 시 즉시 체결하지 않고 PENDING 상태로 대기
-            if trading_suspended or market_closed:
-                wait_reason = "거래정지 상태" if trading_suspended else "휴장일/장 운영 외 시간"
+            # 거래정지, 휴장 또는 매도 시세 미확인/노후화 시 즉시 체결하지 않고 PENDING 상태로 대기
+            if trading_suspended or market_closed or quote_hold_reason:
+                wait_reason = (
+                    "거래정지 상태"
+                    if trading_suspended
+                    else (quote_hold_reason if quote_hold_reason else "휴장일/장 운영 외 시간")
+                )
                 db.add(
                     OrderJournal(
                         mode="paper",
@@ -695,19 +744,22 @@ class PaperBroker(BrokerInterface):
         now_dt = now or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
+        today_kst = now_dt.astimezone(KST).strftime("%Y-%m-%d")
 
         pending = (
             await db.execute(
-                select(OrderJournal).where(
+                select(OrderJournal)
+                .where(
                     OrderJournal.mode == "paper",
                     OrderJournal.status.in_(["PENDING", "PARTIAL"]),
                 )
+                .order_by(OrderJournal.created_at.asc(), OrderJournal.id.asc())
             )
         ).scalars().all()
         if not pending:
             return 0
 
-        # 1단계: 트랜잭션 밖에서 최신 설정·서킷브레이커·개장·시세 유효성·거래정지·기업행위 재검증
+        # 1단계: 트랜잭션 밖에서 최신 설정·실시간 보유평가 기반 서킷브레이커·개장·시세 신선도·거래정지·기업행위 재검증
         cfg = await get_runtime_config(db)
         new_buy_enabled = bool(cfg.get("new_buy_enabled", True))
         pause_reason = str(cfg.get("pause_reason") or "원격 제어로 신규 매수 중지")
@@ -716,30 +768,80 @@ class PaperBroker(BrokerInterface):
         max_positions = int(risk_cfg.get("max_positions", 3))
         effective_stale_sec = int(risk_cfg.get("stale_quote_seconds", stale_quote_seconds))
 
-        snap_ro = await self._ensure_ledger(db, now=now_dt, commit=True)
-        cb_active = bool(snap_ro.circuit_breaker_triggered) or (float(snap_ro.daily_pnl_pct or 0.0) <= daily_limit)
-        held_symbols = {
-            p.symbol
-            for p in (
-                await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))
-            ).scalars().all()
-        }
+        snap_ro = (
+            await db.execute(
+                select(AccountSnapshot)
+                .where(AccountSnapshot.mode == "paper")
+                .order_by(AccountSnapshot.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        held_positions = (
+            await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))
+        ).scalars().all()
 
-        ready_items: List[Tuple[int, Optional[QuoteData], str]] = []
+        quote_cache: Dict[str, Optional[QuoteData]] = {}
+        quote_check_cache: Dict[str, Tuple[bool, str]] = {}
+
+        async def _get_checked_quote(sym: str) -> Tuple[Optional[QuoteData], bool, str]:
+            if sym not in quote_cache:
+                quote_cache[sym] = await self.get_quote(db, sym)
+            q_obj = quote_cache[sym]
+            if sym not in quote_check_cache:
+                quote_check_cache[sym] = validate_quote_freshness(
+                    q_obj,
+                    now=now_dt,
+                    stale_seconds=effective_stale_sec,
+                )
+            return q_obj, quote_check_cache[sym][0], quote_check_cache[sym][1]
+
+        # 대기 매수 주문이 있는 경우, 저장된 오래된 스냅샷 대신 보유 종목의 실시간 시세로 일일 손익을 재평가합니다.
+        has_buy_orders = any((row.side or "").upper() == "BUY" for row in pending)
+        cb_persisted = bool(snap_ro and snap_ro.date_str == today_kst and snap_ro.circuit_breaker_triggered)
+        realtime_cb_hit = False
+        pnl_uncertain_reason = ""
+        evaluated_quotes: Dict[str, float] = {}
+
+        if has_buy_orders and not cb_persisted:
+            if snap_ro is not None and snap_ro.date_str == today_kst and float(snap_ro.daily_start_equity_krw or 0.0) > 0:
+                krw_eval = 0.0
+                for pos in held_positions:
+                    q_pos, q_ok, q_err = await _get_checked_quote(pos.symbol)
+                    if not q_ok or q_pos is None:
+                        pnl_uncertain_reason = (
+                            f"보유 종목({pos.symbol}) 시세 미확인/노후화로 일일 손실 한도 평가 불가({q_err})"
+                        )
+                        break
+                    evaluated_quotes[pos.symbol] = float(q_pos.price)
+                    if (pos.currency or "KRW") == "KRW":
+                        krw_eval += float(q_pos.price) * pos.quantity
+                if not pnl_uncertain_reason:
+                    realtime_equity_krw = float(snap_ro.cash_krw or 0.0) + krw_eval
+                    start_eq = float(snap_ro.daily_start_equity_krw)
+                    realtime_pnl_pct = round(((realtime_equity_krw - start_eq) / start_eq) * 100.0, 2)
+                    if realtime_pnl_pct <= daily_limit:
+                        realtime_cb_hit = True
+            elif snap_ro is not None and snap_ro.date_str == today_kst:
+                if float(snap_ro.daily_pnl_pct or 0.0) <= daily_limit:
+                    realtime_cb_hit = True
+
+        cb_active = cb_persisted or realtime_cb_hit
+
+        ready_items: List[Tuple[int, str, Optional[QuoteData], str]] = []
         cancel_actions: Dict[int, str] = {}
         hold_reasons: Dict[int, str] = {}
         corp_cache: Dict[str, Dict[str, Any]] = {}
 
         for row in pending:
             remaining = max(0, row.quantity - row.filled_quantity)
+            side_up = (row.side or "").upper()
             if remaining <= 0:
-                ready_items.append((row.id, None, "잔여 수량 없음"))
+                ready_items.append((row.id, side_up, None, "잔여 수량 없음"))
                 continue
 
-            side_up = (row.side or "").upper()
             mkt = (row.market or infer_market(row.symbol)).upper()
 
-            # 매수 주문은 체결 직전 매수 중지·일일 손실 제한·슬롯 제한을 우선 재검증
+            # 매수 주문은 체결 직전 매수 중지·일일 손실 제한·손익 평가 가능 여부를 우선 재검증
             if side_up == "BUY":
                 if not new_buy_enabled:
                     cancel_actions[row.id] = f"신규 매수 중지 설정({pause_reason})으로 대기 매수 주문 취소"
@@ -749,8 +851,8 @@ class PaperBroker(BrokerInterface):
                         f"일일 손실 한도({daily_limit}%) 또는 서킷브레이커 발동으로 대기 매수 주문 취소"
                     )
                     continue
-                if int(row.filled_quantity or 0) == 0 and row.symbol not in held_symbols and len(held_symbols) >= max_positions:
-                    cancel_actions[row.id] = f"최대 보유 슬롯 도달({len(held_symbols)}/{max_positions})로 대기 매수 주문 취소"
+                if pnl_uncertain_reason:
+                    hold_reasons[row.id] = f"{pnl_uncertain_reason} — 대기 매수 안전 보류"
                     continue
 
             if row.eligible_after is not None:
@@ -777,21 +879,11 @@ class PaperBroker(BrokerInterface):
                 hold_reasons[row.id] = "장 마감 동시호가 구간(15:20 KST 이후) 신규 매수 대기로 유지"
                 continue
 
-            q = await self.get_quote(db, row.symbol)
-            if not q or q.price <= 0 or math.isnan(q.price):
-                hold_reasons[row.id] = "유효한 실시간 시세 조회 실패로 대기 유지"
+            q, q_ok, q_err = await _get_checked_quote(row.symbol)
+            if not q_ok or q is None:
+                hold_reasons[row.id] = f"{q_err}으로 대기 유지"
                 continue
-
-            fetched_at = getattr(q, "fetched_at", None)
-            if not isinstance(fetched_at, datetime):
-                hold_reasons[row.id] = "시세 수신 시각(fetched_at) 미확인으로 대기 유지"
-                continue
-            if fetched_at.tzinfo is None:
-                fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-            quote_age = (now_dt - fetched_at).total_seconds()
-            if quote_age > effective_stale_sec:
-                hold_reasons[row.id] = f"시세 노후화({int(quote_age)}초 > {effective_stale_sec}초)로 대기 유지"
-                continue
+            evaluated_quotes[row.symbol] = float(q.price)
 
             # 거래정지 및 기업행위 공시 재검증
             is_suspended = getattr(q, "trading_suspended", False) is True
@@ -811,7 +903,8 @@ class PaperBroker(BrokerInterface):
                     row.symbol, days=14, limit=10, market=mkt
                 )
             corp_res = corp_cache[row.symbol]
-            corp_detected = corp_res.get("verification_status") == "DETECTED"
+            v_status = str(corp_res.get("verification_status") or "UNCONFIRMED")
+            corp_detected = v_status == "DETECTED"
 
             if is_suspended or corp_detected:
                 detail = "거래정지 감지" if is_suspended else corp_res.get("reason", "기업행위 공시 감지")
@@ -821,21 +914,35 @@ class PaperBroker(BrokerInterface):
                     hold_reasons[row.id] = f"[CORPORATE_ACTION_HOLD] {detail}로 매도 체결 보류"
                 continue
 
-            corp_note = ""
-            if corp_res.get("verification_status") not in ("VERIFIED_NONE", "VERIFIED_NO_KEYWORD"):
-                corp_note = f" / 기업행위:{corp_res.get('verification_status')}"
+            if v_status in ("VERIFIED_NONE", "VERIFIED_NO_KEYWORD"):
+                corp_note = " / 기업행위:제목키워드기반(원장정합성미검증)"
+            else:
+                follow_up = str(corp_res.get("follow_up_action") or "").strip()
+                corp_note = f" / 기업행위:{v_status}({follow_up})" if follow_up else f" / 기업행위:{v_status}"
 
-            ready_items.append((row.id, q, corp_note))
+            ready_items.append((row.id, side_up, q, corp_note))
 
         if not ready_items and not cancel_actions and not hold_reasons:
             return 0
 
-        # 2단계: BEGIN IMMEDIATE 쓰기 락 경계 내에서 취소·유지 사유 기록 및 현금·포지션·저널·스냅샷 일괄 커밋
+        # 2단계: BEGIN IMMEDIATE 쓰기 락 경계 내에서 보유평가·서킷브레이커·슬롯·현금 일괄 검증 및 원장 커밋
         await self._begin_immediate(db)
         reconciled = 0
         try:
             snap = await self._ensure_ledger(db, now=now_dt, commit=False)
+            pos_rows = (
+                await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))
+            ).scalars().all()
+            held_symbols = {p.symbol for p in pos_rows}
+            for p in pos_rows:
+                if p.symbol in evaluated_quotes:
+                    p.current_price = evaluated_quotes[p.symbol]
+            if evaluated_quotes:
+                await self._refresh_snapshot_totals(db, snap)
+
             cb_locked_now = bool(snap.circuit_breaker_triggered) or (float(snap.daily_pnl_pct or 0.0) <= daily_limit)
+            if cb_locked_now and not snap.circuit_breaker_triggered:
+                snap.circuit_breaker_triggered = True
 
             for row_id, hold_msg in hold_reasons.items():
                 row = (
@@ -866,7 +973,10 @@ class PaperBroker(BrokerInterface):
                     else:
                         row.execution_assumption = f"{cancel_msg} (원장 미반영)"
 
-            for row_id, q, corp_note in ready_items:
+            # 매도 주문을 먼저 반영해 전량 청산 시 확보되는 슬롯·현금이 후속 매수에 일관되게 반영되도록 정렬
+            ordered_ready = sorted(ready_items, key=lambda item: 0 if item[1] == "SELL" else 1)
+
+            for row_id, _side_up, q, corp_note in ordered_ready:
                 row = (
                     await db.execute(
                         select(OrderJournal).where(
@@ -888,16 +998,29 @@ class PaperBroker(BrokerInterface):
                 if q is None or q.price <= 0:
                     continue
 
-                if (row.side or "").upper() == "BUY" and cb_locked_now:
-                    cancel_msg = f"일일 손실 한도({daily_limit}%) 또는 서킷브레이커 발동으로 대기 매수 주문 취소"
-                    row.status = "CANCELLED"
-                    row.reason = f"{row.reason} | {cancel_msg}" if row.reason else cancel_msg
-                    row.execution_assumption = cancel_msg
-                    continue
+                row_side = (row.side or "").upper()
+                if row_side == "BUY":
+                    if cb_locked_now:
+                        cancel_msg = f"일일 손실 한도({daily_limit}%) 또는 서킷브레이커 발동으로 대기 매수 주문 취소"
+                        row.status = "CANCELLED"
+                        row.reason = f"{row.reason} | {cancel_msg}" if row.reason else cancel_msg
+                        row.execution_assumption = (
+                            f"{cancel_msg} (기체결 {row.filled_quantity}주 원장 보존)"
+                            if int(row.filled_quantity or 0) > 0
+                            else cancel_msg
+                        )
+                        continue
+                    is_new_slot = int(row.filled_quantity or 0) == 0 and row.symbol not in held_symbols
+                    if is_new_slot and len(held_symbols) >= max_positions:
+                        cancel_msg = f"최대 보유 슬롯 도달({len(held_symbols)}/{max_positions})로 대기 매수 주문 취소"
+                        row.status = "CANCELLED"
+                        row.reason = f"{row.reason} | {cancel_msg}" if row.reason else cancel_msg
+                        row.execution_assumption = f"{cancel_msg} (원장 미반영)"
+                        continue
 
                 slip_bps = float(getattr(row, "slippage_bps", 0.0) or 0.0)
                 slip_factor = (slip_bps / 10000.0) if slip_bps > 0 else 0.0
-                exec_price = q.price * (1.0 + slip_factor) if row.side == "BUY" else q.price * (1.0 - slip_factor)
+                exec_price = q.price * (1.0 + slip_factor) if row_side == "BUY" else q.price * (1.0 - slip_factor)
                 if row.currency == "KRW":
                     exec_price = round(exec_price, 0)
                 else:
@@ -907,13 +1030,17 @@ class PaperBroker(BrokerInterface):
                 fee_rate = US_FEE_RATE if row.currency == "USD" else FEE_RATE
                 fee = round(gross * fee_rate, 4 if row.currency == "USD" else 0)
 
-                if row.side == "BUY":
+                if row_side == "BUY":
                     avail = snap.cash_usd if row.currency == "USD" else snap.cash_krw
                     if gross + fee > avail:
                         cancel_msg = f"가상 {row.currency} 예수금 부족(필요 {gross + fee:,.2f} / 가용 {avail:,.2f})으로 대기 매수 주문 취소"
                         row.status = "CANCELLED"
                         row.reason = f"{row.reason} | {cancel_msg}" if row.reason else cancel_msg
-                        row.execution_assumption = cancel_msg
+                        row.execution_assumption = (
+                            f"{cancel_msg} (기체결 {row.filled_quantity}주 원장 보존)"
+                            if int(row.filled_quantity or 0) > 0
+                            else cancel_msg
+                        )
                         continue
                     if row.currency == "USD":
                         snap.cash_usd -= (gross + fee)
@@ -922,6 +1049,7 @@ class PaperBroker(BrokerInterface):
                     await self._upsert_buy_position(
                         db, row.market, row.currency, row.symbol, row.name, remaining, exec_price, row.reason
                     )
+                    held_symbols.add(row.symbol)
                 else:
                     pos = (
                         await db.execute(
@@ -960,6 +1088,7 @@ class PaperBroker(BrokerInterface):
                     pos.current_price = exec_price
                     if pos.quantity == 0:
                         pos.trailing_active = False
+                        held_symbols.discard(row.symbol)
 
                     row.tax_krw = (row.tax_krw or 0.0) + tax
                     row.realized_pnl_krw = round((row.realized_pnl_krw or 0.0) + realized_pnl_krw, 0)
@@ -982,7 +1111,7 @@ class PaperBroker(BrokerInterface):
                 )
                 reconciled += 1
 
-            if reconciled > 0:
+            if reconciled > 0 or evaluated_quotes:
                 await self._refresh_snapshot_totals(db, snap)
             await db.commit()
             return reconciled

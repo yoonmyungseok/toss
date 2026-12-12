@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, time, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -170,3 +171,62 @@ def calculate_order_quantity(
     if available_cash >= stock_price * 1.001 and open_positions_count == 0:
         return 1
     return 0
+
+
+def validate_quote_freshness(
+    quote: Optional[Any],
+    now: Optional[datetime] = None,
+    stale_seconds: int = 900,
+    *,
+    allow_unconfirmed_timestamp: bool = False,
+    allow_daily_fallback: bool = False,
+) -> Tuple[bool, str]:
+    """
+    시세의 유효성, 실시간성(일봉 종가 폴백 분리), 조회 시각(fetched_at), 원본 시장 시각(quote_timestamp)을 검증합니다.
+    반환값: (유효 여부, 보류/차단 사유)
+    """
+    if quote is None:
+        return False, "유효한 실시간 시세 조회 실패"
+
+    try:
+        price = float(getattr(quote, "price", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False, "시세 가격 파싱 실패"
+
+    if price <= 0 or math.isnan(price):
+        return False, "유효하지 않은 시세 가격(0 이하/NaN)"
+
+    price_basis = str(getattr(quote, "price_basis", "realtime") or "realtime")
+    is_realtime = bool(getattr(quote, "is_realtime", True))
+    if not allow_daily_fallback and (not is_realtime or price_basis == "daily_close_fallback"):
+        src = str(getattr(quote, "source", "") or "fallback")
+        return False, f"비실시간 일봉 종가 폴백({src}/{price_basis})으로 실시간 시세 판정 불가"
+
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+    fetched_at = getattr(quote, "fetched_at", None)
+    if not isinstance(fetched_at, datetime):
+        return False, "시세 조회 시각(fetched_at) 미확인"
+    if fetched_at.tzinfo is None:
+        fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+
+    fetched_age = (now_dt - fetched_at).total_seconds()
+    if fetched_age > stale_seconds:
+        return False, f"시세 조회 시각 노후화({int(fetched_age)}초 > {stale_seconds}초)"
+
+    quote_ts = getattr(quote, "quote_timestamp", None)
+    if not isinstance(quote_ts, datetime):
+        if allow_unconfirmed_timestamp:
+            return True, ""
+        ts_src = str(getattr(quote, "timestamp_source", "") or "unconfirmed")
+        return False, f"원본 시장 가격 발생 시각(quote_timestamp) 미확인({ts_src})"
+
+    if quote_ts.tzinfo is None:
+        quote_ts = quote_ts.replace(tzinfo=timezone.utc)
+    origin_age = (now_dt - quote_ts).total_seconds()
+    if origin_age > stale_seconds:
+        return False, f"원본 시장 시세 노후화({int(origin_age)}초 > {stale_seconds}초, 출처 {getattr(quote, 'source', '')})"
+
+    return True, ""

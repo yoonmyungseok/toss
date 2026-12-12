@@ -21,6 +21,12 @@ class QuoteData:
     open_price: float
     source: str
     fetched_at: datetime
+    # 원본 시장 가격 발생 시각(미확인 시 None) 및 가격 성격 구분
+    quote_timestamp: Optional[datetime] = None
+    is_realtime: bool = True
+    price_basis: str = "realtime"  # realtime | daily_close_fallback | unknown
+    timestamp_source: str = ""
+    trading_suspended: bool = False
 
 
 @dataclass

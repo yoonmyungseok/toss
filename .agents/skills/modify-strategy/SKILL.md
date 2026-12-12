@@ -13,7 +13,7 @@ description: >-
 - **시장 일정·서머타임**: `backend/app/strategy/market_hours.py` (`get_market_session_status`, `is_market_holiday`, `get_cached_market_calendar`)
 - **국내·미국 후보 탐색**: `backend/app/strategy/screener.py` (`evaluate_candidate`)
 - **백테스트 (학습/검증 분리)**: `backend/app/strategy/backtest.py` (`run_split_backtest`)
-- **리스크 및 포지션 사이징**: `backend/app/strategy/risk.py` (`evaluate_safety_status`, `check_position_exit`, `calculate_order_quantity`)
+- **리스크 및 포지션 사이징**: `backend/app/strategy/risk.py` (`evaluate_safety_status`, `check_position_exit`, `calculate_order_quantity`, `validate_quote_freshness`)
 - **매매 엔진 및 기업행위 가드**: `backend/app/strategy/engine.py` (`run_scan_and_trade`, `monitor_positions`, `run_backtest_comparison`, `_inspect_corporate_action_guard`)
 - **기본 설정 및 스키마 검증**: `backend/app/services/runtime_config.py` (`DEFAULT_RUNTIME_CONFIG`, `DEFAULT_PRESETS`, `RuntimeConfigUpdateSchema`)
 - **모의 브로커(KRW/USD 분리·멱등성)**: `backend/app/brokers/paper.py` (`PaperBroker`)

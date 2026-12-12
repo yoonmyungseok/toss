@@ -48,6 +48,7 @@ from app.strategy.risk import (
     calculate_order_quantity,
     check_position_exit,
     evaluate_safety_status,
+    validate_quote_freshness,
 )
 from app.strategy.screener import evaluate_candidate
 
@@ -207,11 +208,13 @@ class TradingEngine:
             quote = await broker.get_quote(db, pos.symbol)
 
             # 미지원·미확인 기업행위(토스 Open API 정형 권리락 데이터 부재) 또는 거래정지 시 임의 수량 보정 및 자동 청산 보류
+            pos_corp_status: Dict[str, Dict[str, Any]] = {}
             hold_reason = await self._inspect_corporate_action_guard(
                 db,
                 pos.symbol,
                 mkt,
                 quote=quote,
+                corp_status_out=pos_corp_status,
             )
             if hold_reason:
                 pos.last_stop_check_at = now
@@ -233,22 +236,31 @@ class TradingEngine:
                 )
                 continue
 
-            # 시세 유효성 및 신선도 검증 실패 시 기존 DB 가격으로 오판하지 않도록 청산 점검 보류
-            quote_invalid_reason = ""
-            if quote is None or quote.price <= 0:
-                quote_invalid_reason = f"유효한 실시간 시세 조회 실패({pos.symbol})로 자동 청산 점검 보류"
-            else:
-                q_fetched = getattr(quote, "fetched_at", None)
-                if not isinstance(q_fetched, datetime):
-                    quote_invalid_reason = f"시세 수신 시각 미확인({pos.symbol})으로 자동 청산 점검 보류"
-                else:
-                    if q_fetched.tzinfo is None:
-                        q_fetched = q_fetched.replace(tzinfo=timezone.utc)
-                    q_age = (now - q_fetched).total_seconds()
-                    if q_age > stale_sec:
-                        quote_invalid_reason = f"시세 노후화({int(q_age)}초 > {stale_sec}초)로 자동 청산 점검 보류"
+            # 기업행위 미확인 상태(DART 미설정·조회실패·매핑누락·수집범위초과·해외종목) 시 파이프라인은 유지하되 사유·조치를 로그로 남깁니다.
+            c_info = pos_corp_status.get(pos.symbol)
+            if c_info and c_info.get("verification_status") in (
+                "UNCONFIGURED",
+                "FETCH_ERROR",
+                "UNMAPPED",
+                "TRUNCATED",
+                "UNSUPPORTED_MARKET",
+            ):
+                await log_system(
+                    db,
+                    "INFO",
+                    "corporate_action_guard",
+                    f"[{active_mode}] 기업행위 공시 미확인({c_info.get('verification_status')}): {pos.name}({pos.symbol})",
+                    f"사유: {c_info.get('reason', '')} | 조치: {c_info.get('follow_up_action', '')}",
+                )
 
-            if quote_invalid_reason:
+            # 시세 유효성·실시간성·원본 시각·신선도 검증 실패 시 기존 DB 가격으로 오판하지 않도록 청산 점검 보류
+            quote_ok, quote_err = validate_quote_freshness(
+                quote,
+                now=now,
+                stale_seconds=stale_sec,
+            )
+            if not quote_ok:
+                quote_invalid_reason = f"{quote_err}({pos.symbol})로 자동 청산 점검 보류"
                 pos.last_stop_check_at = now
                 actions.append({"symbol": pos.symbol, "status": "HOLD_QUOTE_UNAVAILABLE", "reason": quote_invalid_reason})
                 await log_system(
@@ -594,6 +606,18 @@ class TradingEngine:
                     context=f"run_scan_and_trade:{sym}:CORPORATE_ACTION_HOLD",
                 )
 
+            if sym in corp_status_map:
+                c_info = corp_status_map[sym]
+                c_stat = str(c_info.get("verification_status") or "")
+                if c_stat in ("UNCONFIGURED", "FETCH_ERROR", "UNMAPPED", "TRUNCATED", "UNSUPPORTED_MARKET") and sym not in corp_hold_reasons:
+                    await log_system(
+                        db,
+                        "INFO",
+                        "corporate_action_guard",
+                        f"[{mode}] 후보 기업행위 공시 미확인({c_stat}): {cand['name']}({sym})",
+                        f"사유: {c_info.get('reason', '')} | 조치: {c_info.get('follow_up_action', '')}",
+                    )
+
             if cand["selected"] and sym not in corp_hold_reasons and sym not in held_symbols and safety["new_buy_allowed"]:
                 if len(open_positions) + len(orders_placed) < int(risk_cfg.get("max_positions", 3)):
                     quote = await broker.get_quote(db, sym)
@@ -619,18 +643,22 @@ class TradingEngine:
                             f"사유: {block_reason}",
                             context=f"run_scan_and_trade:{sym}:trading_suspended",
                         )
-                    elif quote is None or quote.price <= 0:
-                        quote_fresh = False
-                        block_reason = f"유효한 실시간 시세 조회 실패 ({sym})로 매수 차단"
                     else:
-                        q_fetched_at = getattr(quote, "fetched_at", None)
-                        if isinstance(q_fetched_at, datetime):
-                            if q_fetched_at.tzinfo is None:
-                                q_fetched_at = q_fetched_at.replace(tzinfo=timezone.utc)
-                            q_age = (datetime.now(timezone.utc) - q_fetched_at).total_seconds()
-                            if q_age > stale_sec:
-                                quote_fresh = False
-                                block_reason = f"개별 종목 시세 노후화({int(q_age)}초 > {stale_sec}초)로 매수 차단"
+                        q_ok, q_err = validate_quote_freshness(
+                            quote,
+                            now=datetime.now(timezone.utc),
+                            stale_seconds=stale_sec,
+                        )
+                        if not q_ok:
+                            quote_fresh = False
+                            block_reason = f"{q_err} ({sym})로 매수 차단"
+                            await log_system(
+                                db,
+                                "WARN",
+                                "risk_guard",
+                                f"[{mode}] 시세 미확인/노후화로 신규 매수 보류: {cand['name']}({sym})",
+                                block_reason,
+                            )
 
                     if quote_fresh:
                         now_utc = datetime.now(timezone.utc)
@@ -667,11 +695,13 @@ class TradingEngine:
                             idem_key = f"swing-{mkt}-{sym}-{kst_date}-{slot}"
                             corp_info = corp_status_map.get(sym, {})
                             corp_vstat = corp_info.get("verification_status", "")
-                            corp_note = (
-                                f" / 기업행위점검:{corp_vstat}(제목기반)"
-                                if corp_vstat
-                                else ""
-                            )
+                            if corp_vstat in ("VERIFIED_NONE", "VERIFIED_NO_KEYWORD"):
+                                corp_note = " / 기업행위:제목키워드기반(원장정합성미검증)"
+                            elif corp_vstat:
+                                corp_follow = str(corp_info.get("follow_up_action") or "").strip()
+                                corp_note = f" / 기업행위:{corp_vstat}({corp_follow})" if corp_follow else f" / 기업행위:{corp_vstat}"
+                            else:
+                                corp_note = ""
                             exec_assumption = (
                                 f"장 운영 외 시간 — 다음 거래일 정규장 개장({eligible_after.isoformat()}) 후 가용 시세 + 슬리피지 {slip_bps}bps 추정치 적용 예정 (체결 미보장{corp_note})"
                                 if is_market_closed and eligible_after is not None

@@ -10,11 +10,12 @@ from sqlalchemy import select
 from app.brokers.base import QuoteData
 from app.brokers.paper import PaperBroker
 from app.collectors import opendart
-from app.models.trading import AccountSnapshot, OrderJournal, Position
+from app.models.trading import AccountSnapshot, OrderJournal, Position, SystemLog
 from app.services.runtime_config import ensure_defaults, get_runtime_config, update_runtime_config
 from app.strategy.engine import TradingEngine
 from app.strategy.indicators import validate_and_normalize_daily_candles
 from app.strategy.market_hours import ET, KST, clear_market_calendar_cache
+from app.strategy.risk import validate_quote_freshness
 
 
 def _make_sequential_candles(end_date: date, days: int = 80, base_price: float = 50_000.0):
@@ -111,6 +112,7 @@ async def test_reconcile_revalidates_buy_vs_sell_safety_guards(async_session_fac
             open_price=195_000.0,
             source="mock",
             fetched_at=open_kst,
+            quote_timestamp=open_kst,
         )
         with patch.object(paper, "get_quote", new=AsyncMock(return_value=fresh_naver)):
             reconciled = await paper.reconcile_pending_orders(db, now=open_kst)
@@ -193,6 +195,7 @@ async def test_reconcile_revalidates_buy_vs_sell_safety_guards(async_session_fac
             open_price=50_000.0,
             source="mock",
             fetched_at=open_kst,
+            quote_timestamp=open_kst,
         )
         with (
             patch("app.brokers.paper.inspect_recent_disclosures", side_effect=fake_corp_inspect),
@@ -252,6 +255,7 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
             open_price=24_900.0,
             source="mock",
             fetched_at=open_kst,
+            quote_timestamp=open_kst,
         )
         open_session = {"is_holiday": False, "is_regular_open": True, "daily_candle_confirmed": False, "status_text": "정규장 운영 중"}
         with (
@@ -292,7 +296,7 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
             patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=QuoteData(
                 symbol="005930", name="삼성전자", price=25_000.0, change_pct=-16.0, volume=100_000,
                 trading_value=2_500_000_000.0, high=25_000.0, low=25_000.0, open_price=25_000.0,
-                source="mock", fetched_at=datetime.now(timezone.utc),
+                source="mock", fetched_at=datetime.now(timezone.utc), quote_timestamp=datetime.now(timezone.utc),
             ))),
             patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=_make_sequential_candles(date(2026, 12, 14), days=30))),
         ):
@@ -431,3 +435,288 @@ async def test_opendart_inspection_distinguishes_verification_states(monkeypatch
     assert trunc_res["verification_status"] == "TRUNCATED"
     assert trunc_res["truncated"] is True
     assert trunc_res["confirmed_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_pending_buy_realtime_pnl_circuit_breaker_sticky_and_uncertain_hold(async_session_factory):
+    """오래된 스냅샷(0%)에서도 보유 종목 실시간 급락 시 대기 매수를 취소하고, 가격 미확인 시 보류하며, 회복·재시작 후에도 당일 서킷브레이커가 유지됨을 검증합니다."""
+    clear_market_calendar_cache()
+    open_kst = datetime(2026, 12, 14, 10, 0, tzinfo=KST)
+    today_str = open_kst.strftime("%Y-%m-%d")
+
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        cfg = await get_runtime_config(db)
+        cfg["risk"]["daily_loss_limit_pct"] = -5.0
+        await update_runtime_config(db, cfg)
+
+        # 스냅샷은 아직 0.0%이지만, 보유 종목(005930)이 급락한 상황 구성
+        db.add(
+            AccountSnapshot(
+                mode="paper",
+                date_str=today_str,
+                cash_krw=50_000.0,
+                stock_eval_krw=50_000.0,
+                total_equity_krw=100_000.0,
+                daily_start_equity_krw=100_000.0,
+                daily_pnl_krw=0.0,
+                daily_pnl_pct=0.0,
+                circuit_breaker_triggered=False,
+            )
+        )
+        db.add(
+            Position(
+                mode="paper",
+                market="KR",
+                currency="KRW",
+                symbol="005930",
+                name="삼성전자",
+                quantity=1,
+                avg_price=50_000.0,
+                current_price=50_000.0,
+                peak_price=50_000.0,
+            )
+        )
+        db.add(
+            OrderJournal(
+                mode="paper",
+                market="KR",
+                currency="KRW",
+                order_id="PEND-BUY-UNCERTAIN",
+                symbol="000660",
+                name="SK하이닉스",
+                side="BUY",
+                quantity=1,
+                price=10_000.0,
+                status="PENDING",
+            )
+        )
+        await db.commit()
+
+        paper = PaperBroker()
+        # 1. 보유 종목 시세 미확인(quote_timestamp=None) 시 대기 매수는 취소되지 않고 안전 보류
+        async def quote_uncertain(_db, sym: str):
+            if sym == "005930":
+                return QuoteData(
+                    symbol="005930", name="삼성전자", price=44_000.0, change_pct=-12.0,
+                    volume=100, trading_value=1000.0, high=50_000.0, low=44_000.0, open_price=50_000.0,
+                    source="naver_finance", fetched_at=open_kst, quote_timestamp=None,
+                )
+            return QuoteData(
+                symbol=sym, name=sym, price=10_000.0, change_pct=0.0,
+                volume=100, trading_value=1000.0, high=10_000.0, low=10_000.0, open_price=10_000.0,
+                source="mock", fetched_at=open_kst, quote_timestamp=open_kst,
+            )
+
+        with patch.object(paper, "get_quote", side_effect=quote_uncertain):
+            assert await paper.reconcile_pending_orders(db, now=open_kst) == 0
+        pend1 = (await db.execute(select(OrderJournal).where(OrderJournal.order_id == "PEND-BUY-UNCERTAIN"))).scalar_one()
+        assert pend1.status == "PENDING"
+        assert "평가 불가" in pend1.execution_assumption
+
+        # 2. 보유 종목 실시간 시세가 44,000원(-6% 전체 손실)으로 확정되면 서킷브레이커 발동 -> 대기 매수 취소 및 Sticky 영속화
+        async def quote_drop(_db, sym: str):
+            price = 44_000.0 if sym == "005930" else 10_000.0
+            return QuoteData(
+                symbol=sym, name=sym, price=price, change_pct=-12.0 if sym == "005930" else 0.0,
+                volume=100, trading_value=1000.0, high=price, low=price, open_price=price,
+                source="mock", fetched_at=open_kst, quote_timestamp=open_kst,
+            )
+
+        with patch.object(paper, "get_quote", side_effect=quote_drop):
+            await paper.reconcile_pending_orders(db, now=open_kst)
+
+        await db.refresh(pend1)
+        assert pend1.status == "CANCELLED"
+        assert "서킷브레이커" in pend1.reason or "일일 손실 한도" in pend1.reason
+
+        snap = (await db.execute(select(AccountSnapshot).order_by(AccountSnapshot.id.desc()).limit(1))).scalar_one()
+        assert snap.circuit_breaker_triggered is True
+        assert snap.daily_pnl_pct <= -5.0
+
+        # 3. 이후 가격이 55,000원으로 회복되고 프로세스 재시작(새 PaperBroker) 후 신규 대기 매수가 있어도 당일 Sticky로 취소
+        db.add(
+            OrderJournal(
+                mode="paper",
+                market="KR",
+                currency="KRW",
+                order_id="PEND-BUY-AFTER-RECOVER",
+                symbol="000660",
+                name="SK하이닉스",
+                side="BUY",
+                quantity=1,
+                price=10_000.0,
+                status="PENDING",
+            )
+        )
+        await db.commit()
+
+        restarted_paper = PaperBroker()
+        async def quote_recover(_db, sym: str):
+            price = 55_000.0 if sym == "005930" else 10_000.0
+            return QuoteData(
+                symbol=sym, name=sym, price=price, change_pct=10.0 if sym == "005930" else 0.0,
+                volume=100, trading_value=1000.0, high=price, low=price, open_price=price,
+                source="mock", fetched_at=open_kst + timedelta(minutes=10), quote_timestamp=open_kst + timedelta(minutes=10),
+            )
+
+        with patch.object(restarted_paper, "get_quote", side_effect=quote_recover):
+            await restarted_paper.reconcile_pending_orders(db, now=open_kst + timedelta(minutes=10))
+
+        pend2 = (await db.execute(select(OrderJournal).where(OrderJournal.order_id == "PEND-BUY-AFTER-RECOVER"))).scalar_one()
+        assert pend2.status == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_quote_origin_timestamp_and_daily_fallback_rejection(async_session_factory):
+    """조회 시각(fetched_at)이 최신이어도 원본 시각이 없거나 미국 일봉 종가 폴백이면 실시간 시세로 판정되지 않음을 검증합니다."""
+    now_dt = datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc)
+
+    # 1. 원본 시각 없는 시세 -> 거부
+    no_origin = QuoteData(
+        symbol="005930", name="삼성전자", price=50_000.0, change_pct=0.0,
+        volume=100, trading_value=1000.0, high=50_000.0, low=50_000.0, open_price=50_000.0,
+        source="naver_finance", fetched_at=now_dt, quote_timestamp=None, timestamp_source="unconfirmed",
+    )
+    ok1, reason1 = validate_quote_freshness(no_origin, now=now_dt, stale_seconds=900)
+    assert ok1 is False
+    assert "quote_timestamp" in reason1
+
+    # 2. 미국 일봉 종가 폴백 -> fetched_at이 방금 전이어도 비실시간으로 거부
+    us_fallback = QuoteData(
+        symbol="AAPL", name="AAPL", price=230.0, change_pct=1.0,
+        volume=100, trading_value=23_000.0, high=231.0, low=228.0, open_price=229.0,
+        source="yahoo_finance_fallback", fetched_at=now_dt, quote_timestamp=now_dt - timedelta(days=1),
+        is_realtime=False, price_basis="daily_close_fallback", timestamp_source="yahoo_daily_candle_bar",
+    )
+    ok2, reason2 = validate_quote_freshness(us_fallback, now=now_dt, stale_seconds=900)
+    assert ok2 is False
+    assert "일봉 종가 폴백" in reason2
+
+    # 3. monitor_positions에서도 원본 시각 없는 시세면 자동 청산 점검 보류
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        db.add(
+            Position(
+                mode="paper", market="KR", currency="KRW", symbol="005930", name="삼성전자",
+                quantity=2, avg_price=60_000.0, current_price=60_000.0, peak_price=60_000.0,
+            )
+        )
+        await db.commit()
+        tr_engine = TradingEngine()
+        with (
+            patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(tr_engine.paper_broker, "get_quote", new=AsyncMock(return_value=no_origin)),
+            patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value={"verification_status": "VERIFIED_NONE", "disclosures": []})),
+        ):
+            actions = await tr_engine.monitor_positions(db, mode="paper")
+        assert len(actions) == 1
+        assert actions[0]["status"] == "HOLD_QUOTE_UNAVAILABLE"
+        assert "quote_timestamp" in actions[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_multiple_pending_buys_enforce_max_slots_with_partial_and_additional_buy(async_session_factory):
+    """여러 대기 매수(기존 보유 추가매수·부분체결·신규진입 다수) 동시 처리 시 최대 보유 슬롯(max_positions)을 초과하지 않음을 검증합니다."""
+    clear_market_calendar_cache()
+    open_kst = datetime(2026, 12, 14, 10, 0, tzinfo=KST)
+
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        cfg = await get_runtime_config(db)
+        cfg["risk"]["max_positions"] = 3
+        await update_runtime_config(db, cfg)
+
+        db.add(
+            AccountSnapshot(
+                mode="paper",
+                date_str=open_kst.strftime("%Y-%m-%d"),
+                cash_krw=500_000.0,
+                stock_eval_krw=20_000.0,
+                total_equity_krw=520_000.0,
+                daily_start_equity_krw=520_000.0,
+            )
+        )
+        # 현재 2종목 보유 중 (005930, 000660) -> 남은 신규 슬롯은 1개
+        db.add_all(
+            [
+                Position(mode="paper", market="KR", currency="KRW", symbol="005930", name="삼성전자", quantity=1, avg_price=10_000.0, current_price=10_000.0, peak_price=10_000.0),
+                Position(mode="paper", market="KR", currency="KRW", symbol="000660", name="SK하이닉스", quantity=1, avg_price=10_000.0, current_price=10_000.0, peak_price=10_000.0),
+            ]
+        )
+        # 대기 매수 3건:
+        # 1) 기존 보유 005930 추가 매수 -> 허용 (슬롯 추가 소비 없음)
+        # 2) 신규 035420 매수 -> 허용 (3/3 슬롯 점유)
+        # 3) 신규 051910 매수 -> 슬롯 초과로 CANCELLED 되어야 함
+        t0 = open_kst - timedelta(minutes=5)
+        db.add_all(
+            [
+                OrderJournal(mode="paper", market="KR", currency="KRW", order_id="BUY-ADD-1", symbol="005930", name="삼성전자", side="BUY", quantity=1, price=10_000.0, status="PENDING", created_at=t0),
+                OrderJournal(mode="paper", market="KR", currency="KRW", order_id="BUY-NEW-1", symbol="035420", name="NAVER", side="BUY", quantity=1, price=10_000.0, status="PENDING", created_at=t0 + timedelta(seconds=1)),
+                OrderJournal(mode="paper", market="KR", currency="KRW", order_id="BUY-NEW-2", symbol="051910", name="LG화학", side="BUY", quantity=1, price=10_000.0, status="PENDING", created_at=t0 + timedelta(seconds=2)),
+            ]
+        )
+        await db.commit()
+
+        paper = PaperBroker()
+        async def fake_quote(_db, sym: str):
+            return QuoteData(
+                symbol=sym, name=sym, price=10_000.0, change_pct=0.0,
+                volume=100, trading_value=1_000_000.0, high=10_000.0, low=10_000.0, open_price=10_000.0,
+                source="mock", fetched_at=open_kst, quote_timestamp=open_kst,
+            )
+
+        with patch.object(paper, "get_quote", side_effect=fake_quote):
+            reconciled = await paper.reconcile_pending_orders(db, now=open_kst)
+
+        assert reconciled == 2
+        orders = {o.order_id: o for o in (await db.execute(select(OrderJournal))).scalars().all()}
+        assert orders["BUY-ADD-1"].status == "FILLED"
+        assert orders["BUY-NEW-1"].status == "FILLED"
+        assert orders["BUY-NEW-2"].status == "CANCELLED"
+        assert "최대 보유 슬롯 도달" in orders["BUY-NEW-2"].reason
+
+        held_after = (await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))).scalars().all()
+        assert len(held_after) == 3
+
+
+@pytest.mark.asyncio
+async def test_corporate_action_unconfirmed_logs_reason_and_followup_without_blocking(async_session_factory):
+    """DART 미설정 등 기업행위 미확인 시 파이프라인을 차단하지 않으면서 SystemLog에 사유와 조치를 기록함을 검증합니다."""
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        db.add(
+            Position(
+                mode="paper", market="KR", currency="KRW", symbol="005930", name="삼성전자",
+                quantity=1, avg_price=50_000.0, current_price=50_000.0, peak_price=50_000.0,
+            )
+        )
+        await db.commit()
+
+        now_utc = datetime.now(timezone.utc)
+        fresh_q = QuoteData(
+            symbol="005930", name="삼성전자", price=51_000.0, change_pct=2.0,
+            volume=100, trading_value=5_100_000.0, high=51_000.0, low=50_000.0, open_price=50_000.0,
+            source="mock", fetched_at=now_utc, quote_timestamp=now_utc,
+        )
+        unconf_res = {
+            "verification_status": "UNCONFIGURED",
+            "reason": "DART_API_KEY가 설정되지 않아 공시 기반 기업행위 확인이 미확인 상태입니다.",
+            "follow_up_action": "backend/.env에 DART_API_KEY를 설정하거나 토스증권·전자공시(DART)에서 기업행위를 직접 확인하세요.",
+            "disclosures": [],
+        }
+
+        tr_engine = TradingEngine()
+        with (
+            patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(tr_engine.paper_broker, "get_quote", new=AsyncMock(return_value=fresh_q)),
+            patch.object(tr_engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=[])),
+            patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value=unconf_res)),
+        ):
+            actions = await tr_engine.monitor_positions(db, mode="paper")
+
+        assert actions == []  # DART 미설정만으로 자동 청산 점검을 차단하지 않음
+        logs = (
+            await db.execute(select(SystemLog).where(SystemLog.module == "corporate_action_guard"))
+        ).scalars().all()
+        assert any("UNCONFIGURED" in l.message and "DART_API_KEY" in l.details for l in logs)

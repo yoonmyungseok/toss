@@ -5,9 +5,9 @@
 ---
 
 ## 1. 핵심 아키텍처 및 역할 분담
-- **브로커 추상화**: 모든 주문·잔고·시세 로직은 `backend/app/brokers/base.py`의 `BrokerInterface`를 통해 `PaperBroker`(모의투자, KRW/USD 분리 원장·부분체결·`idempotency_key` 멱등성·체결 직전 대기 주문 안전장치 재검증 `reconcile_pending_orders` 및 `PENDING_ORDER_POLICY`)와 `TossBroker`(토스증권 Open API, OAuth 2.0 Client Credentials + `/api/v1/*`)가 동일한 파이프라인을 공유해야 합니다.
-- **공시·시황 데이터**: `backend/app/collectors/opendart.py`는 `DART_API_KEY`가 설정된 경우에만 최근 공시를 수집해 전략/리포트 컨텍스트에 합류시키며(`inspect_recent_disclosures`로 미설정·오류·매핑 누락·범위 초과·공시 없음을 구분), 미설정·오류 시 매매 파이프라인을 차단하지 않습니다. 단, 분할·합병·감자·상장폐지 등 기업행위 공시 또는 `trading_suspended` 감지 시 `_inspect_corporate_action_guard`가 신규 매수 차단 및 자동 손절 보류를 수행합니다.
-- **일봉 품질 및 모의 체결 정합성**: `backend/app/strategy/indicators.py`의 `validate_and_normalize_daily_candles`가 날짜·정렬·중복·장중 미확정 봉·최신성을 검증하며, `engine.py`는 후보 선정용 일봉 종가와 실제 모의 체결 기준 시세(`quote.price`)를 분리하고 장 외 시간 자동 청산·긴급 매도는 `PENDING`으로 보류합니다.
+- **브로커 추상화**: 모든 주문·잔고·시세 로직은 `backend/app/brokers/base.py`의 `BrokerInterface`를 통해 `PaperBroker`(모의투자, KRW/USD 분리 원장·부분체결·`idempotency_key` 멱등성·체결 직전 대기 주문 안전장치 재검증 `reconcile_pending_orders` 및 `PENDING_ORDER_POLICY` — `BEGIN IMMEDIATE` 경계 내 실시간 보유 평가액 기반 서킷브레이커 Sticky 영속화·슬롯/현금 일관 검증)와 `TossBroker`(토스증권 Open API, OAuth 2.0 Client Credentials + `/api/v1/*`)가 동일한 파이프라인을 공유해야 합니다.
+- **공시·시황 데이터**: `backend/app/collectors/opendart.py`는 `DART_API_KEY`가 설정된 경우에만 최근 공시를 수집해 전략/리포트 컨텍스트에 합류시키며(`inspect_recent_disclosures`로 미설정·오류·매핑 누락·범위 초과·공시 없음을 구분), 미설정·오류 시 매매 파이프라인을 차단하지 않습니다(미확인 사유 및 사용자 조치는 `SystemLog`와 대시보드에 기록). 단, 분할·합병·감자·상장폐지 등 기업행위 공시 또는 `trading_suspended` 감지 시 `_inspect_corporate_action_guard`가 신규 매수 차단 및 자동 손절 보류를 수행합니다.
+- **일봉 품질 및 모의 체결 정합성**: `backend/app/strategy/indicators.py`의 `validate_and_normalize_daily_candles`가 날짜·정렬·중복·장중 미확정 봉·최신성을 검증하며, `QuoteData` 및 `risk.py`의 `validate_quote_freshness`가 시세 조회 시각(`fetched_at`)과 원본 시장 발생 시각(`quote_timestamp`)·실시간성(`is_realtime`)을 분리 검증해 일봉 종가 폴백이나 원본 시각 미확인 시세가 실시간 시세로 판정되지 않도록 차단·보류합니다. `engine.py`는 후보 선정용 일봉 종가와 실제 모의 체결 기준 시세(`quote.price`)를 분리하고 장 외 시간 자동 청산·긴급 매도는 `PENDING`으로 보류합니다.
 - **AI 역할 분담** (`requests` 기반 경량 REST 클라이언트, 공식 SDK 미사용):
   - **Gemini**: 정량 스윙 전략(`screener.py`, `risk.py`)이 확정한 후보에 대한 초보자용 한국어 설명·시황 요약 및 의사결정 보조 (**Fail-Closed** — 쿼터 95% 안전선·PT 자정 리셋·쿨다운 가드 적용, 실패 시 신규 진입 차단 또는 `"미확인"` 기록)
   - **Ollama (`qwen3.5:9b`)**: 매매 크리티컬 패스에서 완전 분리(Read-Only Observer) — 전역 `threading.Lock` 직렬화, `/api/tags` 60s TTL 캐시, `<think>` 제거, `num_ctx` 제한 적용 하에 백그라운드 요약 및 최종 보고서 폴백 전담

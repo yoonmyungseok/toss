@@ -18,8 +18,8 @@
   - 일일 누적 손실 **`-5%`** 도달 시 당일 신규 매수 전면 중단 (DB 영속 Sticky Circuit Breaker)
   - 종목당 손절 **`-5%`** 고정 손절 / 트레일링 익절(**`+7%`** 활성화 → 고점 대비 **`-2.5%`** 하락 시 익절)
   - 기업행위·거래정지 가드(`_inspect_corporate_action_guard`, `inspect_recent_disclosures`): OpenDART 분할·합병·감자·상장폐지 공시 및 `trading_suspended` 감지 시 신규 매수 차단 및 자동 손절 보류(미설정·조회 실패·매핑 누락·수집 범위 초과 상태 및 제목 기반 점검 한계 구분 표시)
-  - 대기 주문 안전장치 재검증(`reconcile_pending_orders`, `PENDING_ORDER_POLICY`): `PENDING`·`PARTIAL` 주문 체결 직전 매수 중지·일일 손실 한도·시장 시간·시세 유효성·거래정지·기업행위를 재평가해 매수/매도 정책에 따라 유지 또는 취소
-  - 일봉 품질 검증(`validate_and_normalize_daily_candles`) 및 체결 시점 분리: 장중 미확정 일봉 제외·최신성 검증 후 확정 일봉만 전략에 사용하며, 후보 선정 일봉 종가와 장중 모의 체결 기준가 분리·장외 자동/긴급 매도 `PENDING` 보류 적용
+  - 대기 주문 안전장치 재검증(`reconcile_pending_orders`, `PENDING_ORDER_POLICY`): `PENDING`·`PARTIAL` 주문 체결 직전 매수 중지·보유 종목 실시간 평가액 기반 일일 손실 한도(Sticky 서킷브레이커)·`BEGIN IMMEDIATE` 경계 내 다중 대기 매수 보유 슬롯 제한·시장 시간·시세 신선도·거래정지·기업행위를 재평가해 유지/보류/취소
+  - 일봉·시세 품질 검증(`validate_and_normalize_daily_candles`, `validate_quote_freshness`) 및 체결 시점 분리: 장중 미확정 일봉 제외·최신성 검증, 시세 조회 시각(`fetched_at`)과 원본 시장 발생 시각(`quote_timestamp`)·비실시간 일봉 종가 폴백(`is_realtime=False`) 분리 검증, 장외 자동/긴급 매도 `PENDING` 보류 적용
   - `ExecutionCoordinator`(`asyncio.Lock`) 실행 직렬화, 개별 종목 `stale_quote_seconds` 검증, `idempotency_key` 기반 중복 체결 방지
 - **로컬 바인딩 및 인증 Fail-Closed**: `HOST=127.0.0.1` 기본 바인딩, `HOST=0.0.0.0` 외부 노출 시 `DASHBOARD_AUTH_TOKEN` 미설정이면 기동 차단(Bearer `/api/*` 및 `/ws/live` 보호)
 - **텔레그램 실시간 알림**: 체결, 손절/트레일링 익절, 일일 한도 차단, 긴급 매도 알림 전송

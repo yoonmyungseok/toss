@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.ai.base import ProviderResult
 from app.ai.router import AIRouter
-from app.brokers.base import OrderResult
+from app.brokers.base import OrderResult, QuoteData
 from app.brokers.paper import PaperBroker
 from app.brokers.toss import TossBroker
 from app.config import settings
@@ -208,7 +208,22 @@ async def test_paper_partial_fill_idempotency_and_reconcile():
 
         # 3. 재시작 후 미체결 잔여 수량 재조정 (미국 정규장 개장 시각 + 신선한 시세)
         us_open_utc = datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc)
-        mock_quote = MagicMock(price=20.0, name="Apple", trading_suspended=False, fetched_at=us_open_utc)
+        mock_quote = QuoteData(
+            symbol="AAPL",
+            name="Apple",
+            price=20.0,
+            change_pct=0.0,
+            volume=100_000,
+            trading_value=2_000_000.0,
+            high=20.0,
+            low=20.0,
+            open_price=20.0,
+            source="mock",
+            fetched_at=us_open_utc,
+            quote_timestamp=us_open_utc,
+            is_realtime=True,
+            price_basis="realtime",
+        )
         with patch.object(paper, "get_quote", new=AsyncMock(return_value=mock_quote)):
             reconciled = await paper.reconcile_pending_orders(db, now=us_open_utc)
             assert reconciled == 1
@@ -292,6 +307,28 @@ async def test_force_ignore_hours_does_not_bypass_safety_guards():
             patch("app.strategy.engine.fetch_recent_disclosures", new=AsyncMock(return_value=[])),
             patch("app.strategy.engine.ai_router.explain_candidate", new=AsyncMock(return_value={"status": "미확인", "model": "gemini-test"})),
             patch.object(tr_engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=candles_ok)),
+            patch.object(
+                tr_engine.paper_broker,
+                "get_quote",
+                new=AsyncMock(
+                    return_value=QuoteData(
+                        symbol="005930",
+                        name="삼성전자",
+                        price=50000.0,
+                        change_pct=0.5,
+                        volume=500000,
+                        trading_value=25_000_000_000.0,
+                        high=50500.0,
+                        low=49500.0,
+                        open_price=49800.0,
+                        source="mock",
+                        fetched_at=datetime.now(timezone.utc),
+                        quote_timestamp=datetime.now(timezone.utc),
+                        is_realtime=True,
+                        price_basis="realtime",
+                    )
+                ),
+            ),
             patch.object(tr_engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
             patch.object(tr_engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value=1400.0)),
             patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),

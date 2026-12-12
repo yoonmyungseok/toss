@@ -95,6 +95,7 @@ async def test_coordinator_serializes_concurrent_executions_without_double_sell(
             open_price=price,
             source="mock",
             fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
         )
 
     async def _run_monitor():
