@@ -193,7 +193,7 @@ def validate_quote_freshness(
     except (TypeError, ValueError):
         return False, "시세 가격 파싱 실패"
 
-    if price <= 0 or math.isnan(price):
+    if price <= 0 or not math.isfinite(price):
         return False, "유효하지 않은 시세 가격(0 이하/NaN)"
 
     price_basis = str(getattr(quote, "price_basis", "realtime") or "realtime")
@@ -213,10 +213,15 @@ def validate_quote_freshness(
         fetched_at = fetched_at.replace(tzinfo=timezone.utc)
 
     fetched_age = (now_dt - fetched_at).total_seconds()
+    # 조회 직후의 미세한 시계 차이만 허용하고 미래 시각은 거부합니다.
+    if fetched_age < -5:
+        return False, "시세 조회 시각이 미래입니다"
     if fetched_age > stale_seconds:
         return False, f"시세 조회 시각 노후화({int(fetched_age)}초 > {stale_seconds}초)"
 
     quote_ts = getattr(quote, "quote_timestamp", None)
+    if str(getattr(quote, "timestamp_source", "")).startswith("unverified:"):
+        return False, "원본 시각 필드의 의미가 검증되지 않았습니다"
     if not isinstance(quote_ts, datetime):
         if allow_unconfirmed_timestamp:
             return True, ""
@@ -226,6 +231,8 @@ def validate_quote_freshness(
     if quote_ts.tzinfo is None:
         quote_ts = quote_ts.replace(tzinfo=timezone.utc)
     origin_age = (now_dt - quote_ts).total_seconds()
+    if origin_age < -5:
+        return False, "원본 시장 시각이 미래입니다"
     if origin_age > stale_seconds:
         return False, f"원본 시장 시세 노후화({int(origin_age)}초 > {stale_seconds}초, 출처 {getattr(quote, 'source', '')})"
 

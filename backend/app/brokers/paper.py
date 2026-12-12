@@ -258,7 +258,8 @@ class PaperBroker(BrokerInterface):
                     origin_ts = datetime.fromisoformat(raw_local_dt.strip().replace("Z", "+00:00"))
                     if origin_ts.tzinfo is None:
                         origin_ts = origin_ts.replace(tzinfo=KST)
-                    ts_src = "naver:localTradedAt"
+                    # 필드의 의미와 시간대가 외부 명세로 검증되지 않아 체결에 사용하지 않습니다.
+                    ts_src = "unverified:naver:localTradedAt"
                 except ValueError:
                     origin_ts = None
             self.last_success_at = datetime.now(timezone.utc)
@@ -790,7 +791,7 @@ class PaperBroker(BrokerInterface):
             if sym not in quote_check_cache:
                 quote_check_cache[sym] = validate_quote_freshness(
                     q_obj,
-                    now=now_dt,
+                    now=now_dt if now is not None else datetime.now(timezone.utc),
                     stale_seconds=effective_stale_sec,
                 )
             return q_obj, quote_check_cache[sym][0], quote_check_cache[sym][1]
@@ -803,6 +804,9 @@ class PaperBroker(BrokerInterface):
         evaluated_quotes: Dict[str, float] = {}
 
         if has_buy_orders and not cb_persisted:
+            if snap_ro is None or snap_ro.date_str != today_kst:
+                # 당일 기준 자산이 아직 없으면 생성 후 다음 실행에서 전체 보유 시세를 검증합니다.
+                pnl_uncertain_reason = "당일 시작 자산 미확인으로 일일 손실 한도 평가 불가"
             if snap_ro is not None and snap_ro.date_str == today_kst and float(snap_ro.daily_start_equity_krw or 0.0) > 0:
                 krw_eval = 0.0
                 for pos in held_positions:
@@ -822,8 +826,7 @@ class PaperBroker(BrokerInterface):
                     if realtime_pnl_pct <= daily_limit:
                         realtime_cb_hit = True
             elif snap_ro is not None and snap_ro.date_str == today_kst:
-                if float(snap_ro.daily_pnl_pct or 0.0) <= daily_limit:
-                    realtime_cb_hit = True
+                pnl_uncertain_reason = "당일 시작 자산이 유효하지 않아 일일 손실 한도 평가 불가"
 
         cb_active = cb_persisted or realtime_cb_hit
 

@@ -42,15 +42,16 @@ def _parse_quote_timestamp(raw: Dict[str, Any]) -> Tuple[Optional[datetime], str
             try:
                 parsed = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
                 if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed, f"toss:{key}"
+                    continue
+                # 후보 필드가 실제 체결 시각이라는 외부 계약은 아직 확인되지 않았습니다.
+                return parsed, f"unverified:toss:{key}"
             except ValueError:
                 continue
         if isinstance(val, (int, float)) and val > 0:
             # 밀리초 단위 epoch 추정 방지를 위해 1e12 이상은 ms로 변환
             sec = float(val) / 1000.0 if float(val) > 1e12 else float(val)
             try:
-                return datetime.fromtimestamp(sec, tz=timezone.utc), f"toss:{key}"
+                return datetime.fromtimestamp(sec, tz=timezone.utc), f"unverified:toss:{key}"
             except (OverflowError, OSError, ValueError):
                 continue
     return None, "unconfirmed"

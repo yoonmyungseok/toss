@@ -55,6 +55,8 @@
   - 미체결(`PENDING`), 부분 체결(`PARTIAL`), 거래정지(`trading_suspended`), 휴장, 시세 누락/노후화(종목별 `stale_quote_seconds`), 재시작 시 `idempotency_key` 및 SQLite 부분 유니크 인덱스(`uq_order_journals_mode_idempotency`) 기반 중복 반영 방지.
   - 일일 누적 손실 `-5%` 서킷브레이커는 `AccountSnapshot.circuit_breaker_triggered` DB 영속 Sticky 플래그로 당일 마감까지 유지된다.
   - 기업행위 가드(`_inspect_corporate_action_guard`): OpenDART 분할·합병·감자·상장폐지 공시 및 `trading_suspended` 감지 시 신규 매수를 차단하고 자동 손절을 보류한다.
+  - DART 미설정·오류·불완전 수집은 미확인과 후속 조치를 기록하되 기존 비차단 규칙을 따른다. 제목 검색은 기업행위 부재나 원장 정합성을 증명하지 않는다.
+  - 날짜 변경 후 당일 시작 자산이 없는 첫 대기 매수는 보류하고 다음 실행에서 보유 시세를 재검증한다. 원본 의미가 검증되지 않은 토스·네이버 시각과 허용 오차를 넘는 미래 시각은 체결에 사용하지 않는다. 공급자 계약 검증 전 모의 체결이 보류될 수 있다.
   - `ExecutionCoordinator`(`asyncio.Lock`)로 스캔·모니터링·긴급매도를 직렬화하고, `HOST=127.0.0.1` 기본 바인딩 및 `HOST=0.0.0.0` 시 `DASHBOARD_AUTH_TOKEN` Fail-Closed 인증을 강제한다.
 
 ### 2.5 Gemini 분석 설명 모듈 (`backend/app/ai/router.py`, `backend/app/strategy/engine.py`)

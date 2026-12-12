@@ -256,7 +256,7 @@ class TradingEngine:
             # 시세 유효성·실시간성·원본 시각·신선도 검증 실패 시 기존 DB 가격으로 오판하지 않도록 청산 점검 보류
             quote_ok, quote_err = validate_quote_freshness(
                 quote,
-                now=now,
+                now=datetime.now(timezone.utc),
                 stale_seconds=stale_sec,
             )
             if not quote_ok:

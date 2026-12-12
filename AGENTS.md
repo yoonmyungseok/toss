@@ -13,6 +13,7 @@
   - **Ollama (`qwen3.5:9b`)**: 매매 크리티컬 패스에서 완전 분리(Read-Only Observer) — 전역 `threading.Lock` 직렬화, `/api/tags` 60s TTL 캐시, `<think>` 제거, `num_ctx` 제한 적용 하에 백그라운드 요약 및 최종 보고서 폴백 전담
 - **실행 직렬화 및 시장 일정**: `backend/app/strategy/coordinator.py`의 `ExecutionCoordinator`(`asyncio.Lock`)가 APScheduler 잡(`main.py`)과 수동 제어 엔드포인트(`routes.py`)의 `run_scan_and_trade`, `monitor_positions`, `emergency_liquidate_all`을 직렬화합니다. `risk.py`와 `market_hours.py`는 `get_market_session_status` 및 일일 1회 캐시된 `TossBroker.get_market_calendar`를 공유합니다.
 - **DB 스키마 마이그레이션 및 멱등성**: `backend/app/database.py`의 `init_db()`는 레거시 SQLite 스키마 컬럼(`circuit_breaker_triggered`, `idempotency_key` 등) 자동 마이그레이션과 `(mode, idempotency_key)` 부분 유니크 인덱스(`uq_order_journals_mode_idempotency`)를 보장합니다.
+- **대기 매수와 시세 검증**: 당일 시작 자산이 없을 때 첫 대기 매수는 보류하고 다음 실행에서 손익을 재평가합니다. 미래 시각과 원본 의미가 검증되지 않은 토스·네이버 시각 필드는 체결에 사용하지 않습니다. 공급자 계약 검증 전에는 모의 체결과 자동 청산이 보류될 수 있습니다.
 - **실행 환경**: Mac mini 로컬 상시 구동 (Python 3.9.6 `FastAPI` + `SQLite WAL` / `React + Vite` TypeScript)
 - **프로덕션 단일 서빙**: `frontend/dist` 빌드 후 FastAPI가 포트 `8000`에서 API와 SPA를 함께 서빙하며, `APScheduler` 중복 실행 방지를 위해 `--workers 1`을 유지해야 합니다.
 

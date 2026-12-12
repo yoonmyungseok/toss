@@ -254,13 +254,14 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
             low=24_800.0,
             open_price=24_900.0,
             source="mock",
-            fetched_at=open_kst,
-            quote_timestamp=open_kst,
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
         )
         open_session = {"is_holiday": False, "is_regular_open": True, "daily_candle_confirmed": False, "status_text": "정규장 운영 중"}
         with (
             patch("app.strategy.engine.scan_market_universe", new=AsyncMock(return_value=universe_mock)),
             patch("app.strategy.engine.fetch_stock_news_with_meta", new=AsyncMock(return_value=[])),
+            patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value={"verification_status": "VERIFIED_NONE", "disclosures": []})),
             patch("app.strategy.engine.ai_router.explain_candidate", new=AsyncMock(return_value={"status": "미확인", "model": "gemini-test"})),
             patch("app.strategy.engine.get_market_session_status", return_value=open_session),
             patch("app.strategy.risk.get_market_session_status", return_value=open_session),
@@ -593,6 +594,13 @@ async def test_quote_origin_timestamp_and_daily_fallback_rejection(async_session
     assert ok2 is False
     assert "일봉 종가 폴백" in reason2
 
+    # 미래 시각과 의미가 확인되지 않은 공급자 필드는 체결 근거가 될 수 없습니다.
+    from dataclasses import replace
+    future = replace(no_origin, quote_timestamp=now_dt + timedelta(minutes=1), timestamp_source="mock")
+    assert validate_quote_freshness(future, now=now_dt)[0] is False
+    unverified = replace(no_origin, quote_timestamp=now_dt, timestamp_source="unverified:toss:updatedAt")
+    assert validate_quote_freshness(unverified, now=now_dt)[0] is False
+
     # 3. monitor_positions에서도 원본 시각 없는 시세면 자동 청산 점검 보류
     async with async_session_factory() as db:
         await ensure_defaults(db)
@@ -606,13 +614,38 @@ async def test_quote_origin_timestamp_and_daily_fallback_rejection(async_session
         tr_engine = TradingEngine()
         with (
             patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
-            patch.object(tr_engine.paper_broker, "get_quote", new=AsyncMock(return_value=no_origin)),
+            patch.object(tr_engine.paper_broker, "get_quote", new=AsyncMock(return_value=replace(no_origin, fetched_at=datetime.now(timezone.utc)))),
             patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value={"verification_status": "VERIFIED_NONE", "disclosures": []})),
         ):
             actions = await tr_engine.monitor_positions(db, mode="paper")
         assert len(actions) == 1
         assert actions[0]["status"] == "HOLD_QUOTE_UNAVAILABLE"
         assert "quote_timestamp" in actions[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_pending_buy_holds_on_first_run_after_date_change(async_session_factory):
+    """전일 스냅샷에서 시작하면 기준 자산 생성 전에 대기 매수를 체결하지 않습니다."""
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=KST)
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        db.add(AccountSnapshot(mode="paper", date_str="2026-12-11", cash_krw=50000,
+                               stock_eval_krw=50000, total_equity_krw=100000,
+                               daily_start_equity_krw=100000, daily_pnl_pct=0))
+        db.add(Position(mode="paper", market="KR", currency="KRW", symbol="005930",
+                        name="보유", quantity=1, avg_price=50000, current_price=50000, peak_price=50000))
+        order = OrderJournal(mode="paper", market="KR", currency="KRW", order_id="DATE-BOUNDARY",
+                             symbol="000660", name="대기", side="BUY", quantity=1, price=10000, status="PENDING")
+        db.add(order)
+        await db.commit()
+        paper = PaperBroker()
+        with patch.object(paper, "get_quote", new=AsyncMock(return_value=None)):
+            assert await paper.reconcile_pending_orders(db, now=now) == 0
+        await db.refresh(order)
+        assert order.status == "PENDING"
+        assert "당일 시작 자산" in order.execution_assumption
+        snap = (await db.execute(select(AccountSnapshot).order_by(AccountSnapshot.id.desc()).limit(1))).scalar_one()
+        assert snap.date_str == "2026-12-14"
 
 
 @pytest.mark.asyncio
