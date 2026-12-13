@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { AlertTriangle, BarChart3, FileText, Pause, Play, RefreshCw, Settings2, ShieldAlert, Terminal } from "lucide-react";
+import tossSecuritiesIcon from "./assets/toss-securities-icon.png";
 import { api } from "./api/client";
 import { EmergencySellModal } from "./components/EmergencySellModal";
 import type { DashboardOverview, IntegrationStatus } from "./types/api";
@@ -123,8 +124,12 @@ export default function App() {
       <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/20 text-sky-400 font-bold">
-              T
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/5 p-1.5 ring-1 ring-white/10">
+              <img
+                src={tossSecuritiesIcon}
+                alt="토스증권"
+                className="h-full w-full object-contain"
+              />
             </div>
             <div>
               <h1 className="text-sm font-bold text-white">토스증권 국내 주식 모의 스윙 관제센터</h1>
