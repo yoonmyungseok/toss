@@ -75,10 +75,8 @@ export interface BalanceInfo {
   mode?: string;
   connected?: boolean;
   cash_krw: number;
-  cash_usd?: number;
   stock_eval_krw: number;
   total_equity_krw: number;
-  total_equity_usd?: number;
   daily_start_equity_krw?: number;
   daily_pnl_krw: number;
   daily_pnl_pct: number;
@@ -311,7 +309,6 @@ export interface RuntimeConfig {
   pause_reason: string;
   paper_capital: {
     initial_capital_krw: number;
-    initial_capital_usd: number;
   };
   risk: RiskConfig;
   costs: {
@@ -319,9 +316,6 @@ export interface RuntimeConfig {
     kr_fee_rate: number;
     kr_sell_tax_rate: number;
     kr_slippage_bps: number;
-    us_fee_rate: number;
-    us_sell_fee_rate: number;
-    us_slippage_bps: number;
   };
   universe: {
     markets: string[];
@@ -331,7 +325,6 @@ export interface RuntimeConfig {
     exclude_managed: boolean;
     min_history_days: number;
     min_trading_value_krw: number;
-    min_trading_value_usd: number;
     max_atr_pct: number;
     overheat_rsi: number;
     overheat_disparity_pct: number;

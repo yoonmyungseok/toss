@@ -13,12 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.base import BrokerInterface, OrderResult, QuoteData
 from app.brokers.toss import TossBroker
-from app.collectors.market_data import fetch_macro_briefing, fetch_us_daily_candles_fallback
 from app.collectors.opendart import inspect_recent_disclosures
 from app.config import settings
 from app.models.trading import AccountSnapshot, OrderJournal, Position
 from app.services.runtime_config import get_runtime_config
-from app.strategy.market_hours import ET, KST, get_cached_market_calendar, get_market_session_status
+from app.strategy.market_hours import KST, get_cached_market_calendar, get_market_session_status
 from app.strategy.risk import validate_quote_freshness
 
 logger = logging.getLogger("toss_trader.paper")
@@ -53,17 +52,12 @@ PENDING_ORDER_POLICY: Dict[str, Any] = {
 # 기본 비용 가정(추정치이며 실제 체결 비용과 다를 수 있음)
 FEE_RATE = 0.00015       # 국내 수수료 0.015% (기존 호환 상수)
 SELL_TAX_RATE = 0.0018   # 국내 매도 증권거래세 0.18% (기존 호환 상수)
-US_FEE_RATE = 0.001      # 미국 수수료 0.10% 추정
-US_SELL_FEE_RATE = 0.00003
 DEFAULT_SLIPPAGE_BPS = 10.0
 
 
 def infer_market(symbol: str) -> str:
-    """종목 코드 형식으로 국내(KR)와 미국(US) 시장을 판별합니다."""
-    s = (symbol or "").strip()
-    if len(s) == 6 and s.isdigit():
-        return "KR"
-    return "US"
+    """국내(KR) 전용 시장 식별자를 반환합니다."""
+    return "KR"
 
 
 class PaperBroker(BrokerInterface):
@@ -113,11 +107,6 @@ class PaperBroker(BrokerInterface):
                 cash_krw=settings.INITIAL_CAPITAL_KRW,
                 stock_eval_krw=0.0,
                 total_equity_krw=settings.INITIAL_CAPITAL_KRW,
-                cash_usd=settings.INITIAL_CAPITAL_USD,
-                stock_eval_usd=0.0,
-                total_equity_usd=settings.INITIAL_CAPITAL_USD,
-                fx_rate_krw_per_usd=1350.0,
-                fx_updated_at=now_dt,
                 daily_start_equity_krw=settings.INITIAL_CAPITAL_KRW,
                 daily_pnl_krw=0.0,
                 daily_pnl_pct=0.0,
@@ -136,10 +125,8 @@ class PaperBroker(BrokerInterface):
                     select(Position).where(Position.mode == "paper", Position.quantity > 0)
                 )
             ).scalars().all()
-            stock_eval_krw = sum(p.current_price * p.quantity for p in positions if (p.currency or "KRW") == "KRW")
-            stock_eval_usd = sum(p.current_price * p.quantity for p in positions if p.currency == "USD")
+            stock_eval_krw = sum(p.current_price * p.quantity for p in positions)
             prev_total_equity_krw = snap.cash_krw + stock_eval_krw
-            prev_total_equity_usd = snap.cash_usd + stock_eval_usd
 
             snap = AccountSnapshot(
                 mode="paper",
@@ -147,11 +134,6 @@ class PaperBroker(BrokerInterface):
                 cash_krw=snap.cash_krw,
                 stock_eval_krw=stock_eval_krw,
                 total_equity_krw=prev_total_equity_krw,
-                cash_usd=snap.cash_usd,
-                stock_eval_usd=stock_eval_usd,
-                total_equity_usd=prev_total_equity_usd,
-                fx_rate_krw_per_usd=snap.fx_rate_krw_per_usd,
-                fx_updated_at=snap.fx_updated_at,
                 daily_start_equity_krw=prev_total_equity_krw,
                 daily_pnl_krw=0.0,
                 daily_pnl_pct=0.0,
@@ -168,27 +150,6 @@ class PaperBroker(BrokerInterface):
                 await db.flush()
         return snap
 
-    async def refresh_fx_rate(self, db: AsyncSession) -> Dict[str, Any]:
-        """원/달러 환율과 적용 시각을 갱신합니다."""
-        snap = await self._ensure_ledger(db)
-        fx_info = None
-        if self.toss._is_configured():
-            fx_info = await self.toss.get_exchange_rate(db)
-        if fx_info and fx_info.get("rate", 0) > 0:
-            snap.fx_rate_krw_per_usd = float(fx_info["rate"])
-            snap.fx_updated_at = datetime.now(timezone.utc)
-            await self._refresh_snapshot_totals(db, snap)
-            await db.commit()
-            return {"rate": snap.fx_rate_krw_per_usd, "source": "toss_open_api", "updated_at": snap.fx_updated_at.isoformat()}
-
-        macro = await fetch_macro_briefing()
-        rate = float(macro.get("usd_krw") or snap.fx_rate_krw_per_usd or 1350.0)
-        snap.fx_rate_krw_per_usd = rate
-        snap.fx_updated_at = datetime.now(timezone.utc)
-        await self._refresh_snapshot_totals(db, snap)
-        await db.commit()
-        return {"rate": rate, "source": str(macro.get("source") or "fallback"), "updated_at": snap.fx_updated_at.isoformat()}
-
     async def get_quote(self, db: AsyncSession, symbol: str) -> Optional[QuoteData]:
         # 토스 Open API가 설정된 경우 시세 조회만 읽기 전용으로 우선 사용
         if self.toss._is_configured():
@@ -198,46 +159,6 @@ class PaperBroker(BrokerInterface):
                 self.last_source = "toss_open_api"
                 self.last_error = ""
                 return q
-
-        market = infer_market(symbol)
-        if market == "US":
-            candles = await fetch_us_daily_candles_fallback(symbol, days=5)
-            if candles:
-                last = candles[-1]
-                prev_close = candles[-2]["close"] if len(candles) >= 2 else last["close"]
-                chg_pct = ((last["close"] / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
-                # 미국 일봉 폴백은 실시간 시세가 아닌 일봉 종가이므로 원본 바 시각과 비실시간 성격을 분리 기록합니다.
-                bar_ts: Optional[datetime] = None
-                raw_ts = last.get("timestamp")
-                if isinstance(raw_ts, str) and raw_ts.strip():
-                    try:
-                        bar_ts = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-                        if bar_ts.tzinfo is None:
-                            bar_ts = bar_ts.replace(tzinfo=timezone.utc)
-                    except ValueError:
-                        bar_ts = None
-                self.last_success_at = datetime.now(timezone.utc)
-                self.last_source = "yahoo_finance_fallback"
-                self.last_error = ""
-                return QuoteData(
-                    symbol=symbol,
-                    name=symbol,
-                    price=float(last["close"]),
-                    change_pct=round(chg_pct, 2),
-                    volume=int(last["volume"]),
-                    trading_value=float(last["close"]) * int(last["volume"]),
-                    high=float(last["high"]),
-                    low=float(last["low"]),
-                    open_price=float(last["open"]),
-                    source="yahoo_finance_fallback",
-                    fetched_at=datetime.now(timezone.utc),
-                    quote_timestamp=bar_ts,
-                    is_realtime=False,
-                    price_basis="daily_close_fallback",
-                    timestamp_source="yahoo_daily_candle_bar" if bar_ts else "unconfirmed",
-                )
-            self.last_error = f"미국 종목({symbol}) 시세 조회 실패"
-            return None
 
         # 국내 폴백: 네이버 금융 공개 API
         url = f"https://m.stock.naver.com/api/stock/{symbol}/basic"
@@ -303,16 +224,13 @@ class PaperBroker(BrokerInterface):
             if candles:
                 return candles
 
-        if infer_market(symbol) == "US":
-            return await fetch_us_daily_candles_fallback(symbol, days=days)
-
         url = f"https://fchart.stock.naver.com/sise.nhn?symbol={symbol}&timeframe=day&count={days}&requestType=0"
         try:
             async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
                 resp = await client.get(url)
             if resp.status_code != 200:
                 return []
-            # XmlET를 사용해 market_hours.ET(미국 동부시간대)와의 이름 충돌을 방지합니다.
+            # XmlET를 사용해 XML ElementTree와 구분합니다.
             root = XmlET.fromstring(resp.text)
             dedup: Dict[str, Dict[str, Any]] = {}
             for item in root.findall(".//item"):
@@ -417,24 +335,14 @@ class PaperBroker(BrokerInterface):
             await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))
         ).scalars().all()
 
-        stock_eval_krw = sum(p.current_price * p.quantity for p in positions if (p.currency or "KRW") == "KRW")
-        stock_eval_usd = sum(p.current_price * p.quantity for p in positions if p.currency == "USD")
+        stock_eval_krw = sum(p.current_price * p.quantity for p in positions)
         total_equity_krw = snap.cash_krw + stock_eval_krw
-        total_equity_usd = snap.cash_usd + stock_eval_usd
-        fx_rate = snap.fx_rate_krw_per_usd or 1350.0
-        combined_krw = total_equity_krw + total_equity_usd * fx_rate
 
         return {
             "mode": "paper",
             "cash_krw": round(snap.cash_krw, 0),
             "stock_eval_krw": round(stock_eval_krw, 0),
             "total_equity_krw": round(total_equity_krw, 0),
-            "cash_usd": round(snap.cash_usd, 2),
-            "stock_eval_usd": round(stock_eval_usd, 2),
-            "total_equity_usd": round(total_equity_usd, 2),
-            "fx_rate_krw_per_usd": round(fx_rate, 2),
-            "fx_updated_at": snap.fx_updated_at.isoformat() if snap.fx_updated_at else None,
-            "combined_equity_krw_estimate": round(combined_krw, 0),
             "realized_pnl_krw": round(snap.realized_pnl_krw, 0),
             "daily_pnl_krw": round(total_equity_krw - snap.daily_start_equity_krw, 0),
             "daily_pnl_pct": round(
@@ -472,8 +380,8 @@ class PaperBroker(BrokerInterface):
     ) -> OrderResult:
         """모의 주문을 실행합니다. 실주문 API는 절대 호출되지 않습니다."""
         side_up = side.upper()
-        mkt = (market or infer_market(symbol)).upper()
-        currency = "USD" if mkt == "US" else "KRW"
+        mkt = "KR"
+        currency = "KRW"
         idem_key = idempotency_key or ""
 
         # [멱등성 사전 조회] 동일 idempotency_key가 이미 원장에 반영되었으면 외부 시세 조회 없이 반환
@@ -624,12 +532,11 @@ class PaperBroker(BrokerInterface):
             order_status = "FILLED" if filled_qty >= quantity else ("PARTIAL" if filled_qty > 0 else "PENDING")
 
             gross_amt = exec_price * filled_qty
-            fee_rate = US_FEE_RATE if currency == "USD" else FEE_RATE
-            fee = round(gross_amt * fee_rate, 4 if currency == "USD" else 0)
+            fee = round(gross_amt * FEE_RATE, 0)
 
             if side_up == "BUY":
                 total_cost = gross_amt + fee
-                avail_cash = snap.cash_usd if currency == "USD" else snap.cash_krw
+                avail_cash = snap.cash_krw
                 if quantity <= 0 or total_cost > avail_cash:
                     db.add(
                         OrderJournal(
@@ -669,10 +576,7 @@ class PaperBroker(BrokerInterface):
                     )
 
                 if filled_qty > 0:
-                    if currency == "USD":
-                        snap.cash_usd -= total_cost
-                    else:
-                        snap.cash_krw -= total_cost
+                    snap.cash_krw -= total_cost
                     await self._upsert_buy_position(db, mkt, currency, symbol, name, filled_qty, exec_price, reason)
 
                 db.add(
@@ -739,18 +643,13 @@ class PaperBroker(BrokerInterface):
                     message="보유 수량 부족",
                 )
 
-            tax_rate = US_SELL_FEE_RATE if currency == "USD" else SELL_TAX_RATE
-            tax = round(gross_amt * tax_rate, 4 if currency == "USD" else 0)
+            tax = round(gross_amt * SELL_TAX_RATE, 0)
             net_proceeds = gross_amt - fee - tax
             realized_pnl = (exec_price - pos.avg_price) * filled_qty - fee - tax
-            fx_rate = snap.fx_rate_krw_per_usd or 1350.0
-            realized_pnl_krw = realized_pnl * fx_rate if currency == "USD" else realized_pnl
+            realized_pnl_krw = realized_pnl
 
             if filled_qty > 0:
-                if currency == "USD":
-                    snap.cash_usd += net_proceeds
-                else:
-                    snap.cash_krw += net_proceeds
+                snap.cash_krw += net_proceeds
                 snap.realized_pnl_krw += realized_pnl_krw
                 if realized_pnl >= 0:
                     snap.win_count += 1
@@ -945,7 +844,7 @@ class PaperBroker(BrokerInterface):
                 db,
                 self.toss,
                 mkt,
-                now_dt.astimezone(ET if mkt == "US" else KST).date(),
+                now_dt.astimezone(KST).date(),
             )
             session = get_market_session_status(mkt, now_dt, toss_calendar=cal)
             if session.get("is_holiday") or not session.get("is_regular_open", False):
@@ -1108,13 +1007,12 @@ class PaperBroker(BrokerInterface):
                     exec_price = round(exec_price, 4)
 
                 gross = exec_price * remaining
-                fee_rate = US_FEE_RATE if row.currency == "USD" else FEE_RATE
-                fee = round(gross * fee_rate, 4 if row.currency == "USD" else 0)
+                fee = round(gross * FEE_RATE, 0)
 
                 if row_side == "BUY":
-                    avail = snap.cash_usd if row.currency == "USD" else snap.cash_krw
+                    avail = snap.cash_krw
                     if gross + fee > avail:
-                        cancel_msg = f"가상 {row.currency} 예수금 부족(필요 {gross + fee:,.2f} / 가용 {avail:,.2f})으로 대기 매수 주문 취소"
+                        cancel_msg = f"가상 KRW 예수금 부족(필요 {gross + fee:,.0f} / 가용 {avail:,.0f})으로 대기 매수 주문 취소"
                         row.status = "CANCELLED"
                         row.reason = f"{row.reason} | {cancel_msg}" if row.reason else cancel_msg
                         row.execution_assumption = (
@@ -1123,10 +1021,7 @@ class PaperBroker(BrokerInterface):
                             else cancel_msg
                         )
                         continue
-                    if row.currency == "USD":
-                        snap.cash_usd -= (gross + fee)
-                    else:
-                        snap.cash_krw -= (gross + fee)
+                    snap.cash_krw -= (gross + fee)
                     await self._upsert_buy_position(
                         db, row.market, row.currency, row.symbol, row.name, remaining, exec_price, row.reason
                     )
@@ -1147,17 +1042,12 @@ class PaperBroker(BrokerInterface):
                         row.reason = f"{row.reason} | {cancel_msg}" if row.reason else cancel_msg
                         row.execution_assumption = cancel_msg
                         continue
-                    tax_rate = US_SELL_FEE_RATE if row.currency == "USD" else SELL_TAX_RATE
-                    tax = round(gross * tax_rate, 4 if row.currency == "USD" else 0)
+                    tax = round(gross * SELL_TAX_RATE, 0)
                     net_proceeds = gross - fee - tax
                     realized_pnl = (exec_price - pos.avg_price) * remaining - fee - tax
-                    fx_rate = snap.fx_rate_krw_per_usd or 1350.0
-                    realized_pnl_krw = realized_pnl * fx_rate if row.currency == "USD" else realized_pnl
+                    realized_pnl_krw = realized_pnl
 
-                    if row.currency == "USD":
-                        snap.cash_usd += net_proceeds
-                    else:
-                        snap.cash_krw += net_proceeds
+                    snap.cash_krw += net_proceeds
 
                     snap.realized_pnl_krw += realized_pnl_krw
                     if realized_pnl >= 0:
@@ -1249,12 +1139,9 @@ class PaperBroker(BrokerInterface):
         positions = (
             await db.execute(select(Position).where(Position.mode == "paper", Position.quantity > 0))
         ).scalars().all()
-        stock_eval_krw = sum(p.current_price * p.quantity for p in positions if (p.currency or "KRW") == "KRW")
-        stock_eval_usd = sum(p.current_price * p.quantity for p in positions if p.currency == "USD")
+        stock_eval_krw = sum(p.current_price * p.quantity for p in positions)
         snap.stock_eval_krw = stock_eval_krw
         snap.total_equity_krw = snap.cash_krw + stock_eval_krw
-        snap.stock_eval_usd = stock_eval_usd
-        snap.total_equity_usd = snap.cash_usd + stock_eval_usd
         snap.daily_pnl_krw = snap.total_equity_krw - snap.daily_start_equity_krw
         if snap.daily_start_equity_krw > 0:
             snap.daily_pnl_pct = round((snap.daily_pnl_krw / snap.daily_start_equity_krw) * 100.0, 2)

@@ -10,7 +10,6 @@ from app.strategy.indicators import compute_indicators, validate_and_normalize_d
 DEFAULT_SCREENER_THRESHOLDS: Dict[str, Any] = {
     "min_history_days": 60,
     "min_trading_value_krw": 5_000_000_000.0,   # 국내 일평균 거래대금 50억원
-    "min_trading_value_usd": 50_000_000.0,      # 미국 일평균 거래대금 5,000만 달러
     "max_zero_volume_days_10d": 1,
     "max_single_day_jump_pct": 35.0,            # 비정상 데이터/극단적 급등락 필터
     "max_atr_pct": 8.0,                         # 과도한 일중 변동성 상한
@@ -36,11 +35,11 @@ def evaluate_candidate(
     주의: 이 점수는 초기 실험용 정량 기준이며 검증된 수익 전략을 의미하지 않습니다.
     """
     cfg = {**DEFAULT_SCREENER_THRESHOLDS, **(config or {})}
-    market = "US" if str(item.get("market", "KR")).upper() == "US" else "KR"
-    currency = "USD" if market == "US" else "KRW"
+    market = "KR"
+    currency = "KRW"
     symbol = str(item.get("symbol", "")).strip()
     name = str(item.get("name") or symbol)
-    sec_type = str(item.get("security_type") or ("FOREIGN_STOCK" if market == "US" else "STOCK"))
+    sec_type = str(item.get("security_type") or "STOCK")
     now_iso = datetime.now(timezone.utc).isoformat()
     data_source = str(item.get("data_source") or "unknown")
     data_ts = str(item.get("data_timestamp") or now_iso)
@@ -120,12 +119,11 @@ def evaluate_candidate(
     if float(ind.get("max_daily_jump_10d_pct", 0.0)) > float(cfg.get("max_single_day_jump_pct", 35.0)):
         exclude_reasons.append(f"비정상 일간 급등락 감지({ind['max_daily_jump_10d_pct']}%)")
 
-    # 5. 유동성 점검 (국내 KRW / 미국 USD 구분)
-    min_tval = float(cfg["min_trading_value_usd"] if market == "US" else cfg["min_trading_value_krw"])
+    # 5. 유동성 점검 (국내 KRW)
+    min_tval = float(cfg["min_trading_value_krw"])
     avg_tval = float(ind.get("avg_trading_value_20d", 0.0))
     if avg_tval < min_tval:
-        unit = "USD" if market == "US" else "원"
-        exclude_reasons.append(f"유동성 부족(20일 평균 거래대금 {avg_tval:,.0f}{unit} < {min_tval:,.0f}{unit})")
+        exclude_reasons.append(f"유동성 부족(20일 평균 거래대금 {avg_tval:,.0f}원 < {min_tval:,.0f}원)")
 
     # 6. 변동성 과다 점검
     atr_pct = float(ind.get("atr14_pct", 0.0))

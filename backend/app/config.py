@@ -57,7 +57,6 @@ class Settings(BaseSettings):
     TRADING_MODE: str = "paper"  # "paper" 전용 (실거래 차단)
     ALLOW_LIVE_TRADING: bool = False
     INITIAL_CAPITAL_KRW: float = 100_000.0
-    INITIAL_CAPITAL_USD: float = 100.0
 
     # Toss Securities Open API
     TOSS_API_KEY: str = ""

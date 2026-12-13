@@ -41,7 +41,7 @@ toss/
 │   │   ├── logging_config.py    # 일별 로테이션 파일 로거, uvicorn 통합, 노이즈 필터
 │   │   ├── database.py          # SQLite WAL 비동기 DB 연결 및 레거시 스키마 마이그레이션
 │   │   ├── models/              # 주문, 포지션, 판단기록, 텔레메트리, 보고서 ORM
-│   │   ├── brokers/             # PaperBroker(모의, KRW/USD 분리·멱등성), TossBroker(실전/읽기전용)
+│   │   ├── brokers/             # PaperBroker(모의, 멱등성·대기주문 재조정), TossBroker(실전/읽기전용)
 │   │   ├── ai/                  # requests 기반 Gemini(Fail-Closed)·Ollama 클라이언트, 텔레메트리, AIRouter
 │   │   ├── services/            # 런타임 설정/스키마 검증(runtime_config), 민감정보 마스킹(security)
 │   │   ├── strategy/            # 지표, 리스크 가드, 실행 코디네이터, 시장일정, 탐색기, 매매 엔진, 백테스트
@@ -76,7 +76,7 @@ cp .env.example .env
 ```
 `backend/.env` 파일에 아래 값을 입력합니다.
 - `TRADING_MODE`, `ALLOW_LIVE_TRADING`: 운용 모드 및 실거래 허용 플래그 (기본 `paper`, `false` — `false`일 때 실주문 API 구조적 차단)
-- `INITIAL_CAPITAL_KRW`, `INITIAL_CAPITAL_USD`: 모의 운용 초기 원화/달러 자금 (기본 `100000`, `100.0`)
+- `INITIAL_CAPITAL_KRW`: 모의 운용 초기 원화 자금 (기본 `100000`)
 - `TOSS_API_KEY`, `TOSS_API_SECRET`, `TOSS_API_BASE_URL`, `TOSS_WS_URL`: 토스증권 Open API OAuth2 Client Credentials 키 및 엔드포인트
 - `GEMINI_API_KEY`, `GEMINI_MODEL`: Gemini AI API 키 및 모델명 (기본 `gemini-3.5-flash-lite`)
 - `DART_API_KEY`: OpenDART 공시 조회 API 키 (선택, 설정 시 종목별 최근 공시를 설명·기업행위 가드·리포트에 자동 반영)

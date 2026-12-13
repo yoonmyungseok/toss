@@ -22,10 +22,9 @@ def _simulate_window(
     """
     미래 데이터 누수 없이(t일 확정 일봉 -> t+1일 시가+슬리피지 체결) 단일 구간을 백테스트합니다.
     """
-    m = "US" if market.upper() == "US" else "KR"
-    fee_rate = float(cost_cfg.get("us_fee_rate" if m == "US" else "kr_fee_rate", 0.00015))
-    sell_tax_rate = float(cost_cfg.get("us_sell_fee_rate" if m == "US" else "kr_sell_tax_rate", 0.0018 if m == "KR" else 0.00003))
-    slippage_bps = float(cost_cfg.get("us_slippage_bps" if m == "US" else "kr_slippage_bps", 10.0))
+    fee_rate = float(cost_cfg.get("kr_fee_rate", 0.00015))
+    sell_tax_rate = float(cost_cfg.get("kr_sell_tax_rate", 0.0018))
+    slippage_bps = float(cost_cfg.get("kr_slippage_bps", 10.0))
 
     stop_loss_pct = float(risk_cfg.get("stop_loss_pct", -5.0))
     trailing_trigger_pct = float(risk_cfg.get("trailing_trigger_pct", 7.0))
@@ -122,9 +121,9 @@ def _simulate_window(
                     pending_action = "SELL"
             else:
                 cand = evaluate_candidate(
-                    {"symbol": symbol, "name": symbol, "market": m, "security_type": "STOCK"},
+                    {"symbol": symbol, "name": symbol, "market": "KR", "security_type": "STOCK"},
                     hist_slice,
-                    config={**DEFAULT_SCREENER_THRESHOLDS, **screener_cfg, "min_trading_value_krw": 0.0, "min_trading_value_usd": 0.0},
+                    config={**DEFAULT_SCREENER_THRESHOLDS, **screener_cfg, "min_trading_value_krw": 0.0},
                 )
                 if cand.get("selected") and float(cand.get("total_score", 0.0)) >= 55.0:
                     pending_action = "BUY"
@@ -178,7 +177,7 @@ def run_split_backtest(
             "symbol": symbol,
             "market": market,
             "insufficient_data_reason": f"백테스트에 필요한 일봉 이력이 부족합니다({len(candles) if candles else 0}일 < 최소 {required_bars}일).",
-            "limitations": _backtest_limitations(market),
+            "limitations": _backtest_limitations(),
         }
 
     usable = len(candles) - min_hist
@@ -189,7 +188,7 @@ def run_split_backtest(
             "symbol": symbol,
             "market": market,
             "insufficient_data_reason": "별도 검증(Out-of-sample) 기간을 분리하기에 일봉 수가 부족합니다.",
-            "limitations": _backtest_limitations(market),
+            "limitations": _backtest_limitations(),
         }
 
     train_res = _simulate_window(
@@ -218,21 +217,18 @@ def run_split_backtest(
     return {
         "verifiable": True,
         "symbol": symbol,
-        "market": market,
-        "currency": "USD" if market.upper() == "US" else "KRW",
+        "market": "KR",
+        "currency": "KRW",
         "execution_rule": "t일 장 마감 확정 일봉 신호 -> t+1일 시가(+슬리피지) 체결 (당일 종가 체결 배제)",
         "train_period": train_res,
         "validation_period": test_res,
-        "limitations": _backtest_limitations(market),
+        "limitations": _backtest_limitations(),
     }
 
 
-def _backtest_limitations(market: str) -> List[str]:
-    notes = [
+def _backtest_limitations() -> List[str]:
+    return [
         "생존자 편향(Survivorship Bias): 토스 Open API가 과거 시점 상장 종목 목록과 상장폐지 종목 시세를 제공하지 않아 현재 상장 종목 기준으로만 검증됩니다.",
         "수정주가와 실제 체결가 차이: 일봉 수정주가(adjusted=true)를 사용하므로 분할·배당락 이후 과거 가격과 당시 실제 주문 가격은 다를 수 있습니다.",
         "모의 체결 한계: 호가 잔량·부분 체결·장중 거래정지는 단순화된 슬리피지/시가 가정으로 근사되며 실제 체결을 보장하지 않습니다.",
     ]
-    if market.upper() == "US":
-        notes.append("미국 수정주가 한계: 토스 Open API 기준 미국 종목은 5% 초과 기업행위만 수정주가가 적용되어 5% 이하 현금배당은 미반영될 수 있습니다.")
-    return notes

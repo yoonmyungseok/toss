@@ -30,8 +30,7 @@ interface Props {
 }
 
 const fmtKRW = (v: number) => `${Math.round(v || 0).toLocaleString("ko-KR")}원`;
-const fmtPrice = (v: number, currency?: string) =>
-  currency === "USD" ? `$${Number(v || 0).toFixed(2)}` : fmtKRW(v);
+const fmtPrice = (v: number, _currency?: string) => fmtKRW(v);
 
 const fmtLogTime = (iso?: string): { short: string; full: string } | null => {
   if (!iso) return null;

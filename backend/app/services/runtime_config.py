@@ -27,7 +27,6 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
     "pause_reason": "",
     "paper_capital": {
         "initial_capital_krw": 100_000.0,
-        "initial_capital_usd": 100.0,
     },
     "risk": {
         "daily_loss_limit_pct": -5.0,
@@ -46,9 +45,6 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
         "kr_fee_rate": 0.00015,          # 0.015% 추정
         "kr_sell_tax_rate": 0.0018,      # 0.18% 증권거래세 추정
         "kr_slippage_bps": 10.0,         # 0.10% 슬리피지 추정
-        "us_fee_rate": 0.001,            # 0.10% 추정
-        "us_sell_fee_rate": 0.00003,     # 매도 SEC/TAF 추정
-        "us_slippage_bps": 10.0,         # 0.10% 슬리피지 추정
     },
     "universe": {
         "markets": ["KR"],
@@ -58,7 +54,6 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
         "exclude_managed": True,
         "min_history_days": 60,
         "min_trading_value_krw": 5_000_000_000,
-        "min_trading_value_usd": 50_000_000,
         "max_atr_pct": 8.0,
         "overheat_rsi": 72.0,
         "overheat_disparity_pct": 12.0,

@@ -2,11 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from zoneinfo import ZoneInfo
 
 import httpx
-
-ET_TZ = ZoneInfo("America/New_York")
 
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
@@ -21,17 +18,6 @@ FALLBACK_UNIVERSE = [
     {"symbol": "069500", "name": "KODEX 200", "price": 34500.0, "change_pct": 0.9, "trading_value": 200_000_000_000, "scan_source": "VOLUME"},
     {"symbol": "323410", "name": "카카오뱅크", "price": 23500.0, "change_pct": 2.6, "trading_value": 85_000_000_000, "scan_source": "SURGE"},
     {"symbol": "005380", "name": "현대차", "price": 215000.0, "change_pct": 1.1, "trading_value": 160_000_000_000, "scan_source": "VOLUME", "market": "KR", "currency": "KRW", "security_type": "STOCK"},
-]
-
-# 미국 시장 토스 Open API 미연동 시 대표 유동성 보통주/ETF 폴백 목록(전체 시장 아님 명시)
-FALLBACK_US_UNIVERSE = [
-    {"symbol": "AAPL", "name": "Apple", "price": 230.0, "change_pct": 0.6, "trading_value": 8_500_000_000, "scan_source": "US_CORE", "market": "US", "currency": "USD", "security_type": "FOREIGN_STOCK"},
-    {"symbol": "MSFT", "name": "Microsoft", "price": 425.0, "change_pct": 0.8, "trading_value": 7_800_000_000, "scan_source": "US_CORE", "market": "US", "currency": "USD", "security_type": "FOREIGN_STOCK"},
-    {"symbol": "NVDA", "name": "NVIDIA", "price": 135.0, "change_pct": 1.9, "trading_value": 19_000_000_000, "scan_source": "US_CORE", "market": "US", "currency": "USD", "security_type": "FOREIGN_STOCK"},
-    {"symbol": "AMZN", "name": "Amazon", "price": 210.0, "change_pct": 1.1, "trading_value": 6_200_000_000, "scan_source": "US_CORE", "market": "US", "currency": "USD", "security_type": "FOREIGN_STOCK"},
-    {"symbol": "GOOGL", "name": "Alphabet", "price": 180.0, "change_pct": 0.7, "trading_value": 4_100_000_000, "scan_source": "US_CORE", "market": "US", "currency": "USD", "security_type": "FOREIGN_STOCK"},
-    {"symbol": "SPY", "name": "SPDR S&P 500 ETF", "price": 595.0, "change_pct": 0.4, "trading_value": 25_000_000_000, "scan_source": "US_ETF", "market": "US", "currency": "USD", "security_type": "FOREIGN_ETF"},
-    {"symbol": "QQQ", "name": "Invesco QQQ Trust", "price": 515.0, "change_pct": 0.6, "trading_value": 15_000_000_000, "scan_source": "US_ETF", "market": "US", "currency": "USD", "security_type": "FOREIGN_ETF"},
 ]
 
 
@@ -168,18 +154,18 @@ async def scan_market_universe(
     toss_broker: Any = None,
     db: Any = None,
 ) -> Dict[str, Any]:
-    """국내(KR) 또는 미국(US) 후보 탐색 대상 유니버스와 탐색 범위 한계를 반환합니다."""
-    m = "US" if market.upper() == "US" else "KR"
+    """국내(KR) 후보 탐색 대상 유니버스와 탐색 범위 한계를 반환합니다."""
+    m = "KR"
     now_iso = datetime.now(timezone.utc).isoformat()
 
     # 1. 토스 Open API가 설정된 경우 공식 마켓별 전체 종목 조회(/api/v1/stocks/all) 우선 사용
     if toss_broker is not None and db is not None and getattr(toss_broker, "_is_configured", lambda: False)():
-        target_markets = ["KOSPI", "KOSDAQ"] if m == "KR" else ["NASDAQ", "NYSE", "AMEX"]
+        target_markets = ["KOSPI", "KOSDAQ"]
         collected: List[Dict[str, Any]] = []
         for mk in target_markets:
             rows = await toss_broker.list_stocks(db, market=mk, status="ACTIVE")
             for r in rows:
-                sec_type = str(r.get("securityType") or ("STOCK" if m == "KR" else "FOREIGN_STOCK"))
+                sec_type = str(r.get("securityType") or "STOCK")
                 is_etf = "ETF" in sec_type or "ETN" in sec_type
                 if not include_etf and is_etf:
                     continue
@@ -197,7 +183,7 @@ async def scan_market_universe(
                         "trading_value": 0.0,
                         "scan_source": f"TOSS_{mk}",
                         "market": m,
-                        "currency": "KRW" if m == "KR" else "USD",
+                        "currency": "KRW",
                         "security_type": sec_type,
                         "common_share": r.get("commonShare"),
                         "trading_suspended": bool(r.get("krxTradingSuspended") or r.get("nxtTradingSuspended")),
@@ -220,87 +206,28 @@ async def scan_market_universe(
             }
 
     # 2. 토스 API 미설정 시 합법적 공개 폴백
-    if m == "KR":
-        scanned = await scan_top_stocks(top_volume=top_volume, top_surge=top_surge)
-        for item in scanned:
-            item.setdefault("market", "KR")
-            item.setdefault("currency", "KRW")
-            item.setdefault("security_type", "ETF" if "KODEX" in item.get("name", "") or "TIGER" in item.get("name", "") else "STOCK")
-            item.setdefault("data_source", "naver_finance_fallback")
-            item.setdefault("data_timestamp", now_iso)
-        if not include_etf:
-            scanned = [it for it in scanned if it.get("security_type") != "ETF"]
-        return {
-            "market": "KR",
-            "items": scanned,
-            "total_discovered": len(scanned),
-            "scope_limited": True,
-            "limitation_reason": "토스 Open API 키 미설정으로 네이버 금융 거래대금·급등 상위 또는 대표 종목 폴백만 탐색했습니다(전체 시장 종목 아님).",
-            "data_source": "naver_finance_fallback",
-            "fetched_at": now_iso,
-        }
-
-    us_items = [dict(it, data_source="us_core_fallback", data_timestamp=now_iso) for it in FALLBACK_US_UNIVERSE]
+    scanned = await scan_top_stocks(top_volume=top_volume, top_surge=top_surge)
+    for item in scanned:
+        item.setdefault("market", "KR")
+        item.setdefault("currency", "KRW")
+        item.setdefault("security_type", "ETF" if "KODEX" in item.get("name", "") or "TIGER" in item.get("name", "") else "STOCK")
+        item.setdefault("data_source", "naver_finance_fallback")
+        item.setdefault("data_timestamp", now_iso)
     if not include_etf:
-        us_items = [it for it in us_items if "ETF" not in it.get("security_type", "")]
+        scanned = [it for it in scanned if it.get("security_type") != "ETF"]
     return {
-        "market": "US",
-        "items": us_items,
-        "total_discovered": len(us_items),
+        "market": "KR",
+        "items": scanned,
+        "total_discovered": len(scanned),
         "scope_limited": True,
-        "limitation_reason": "토스 Open API 키 미설정으로 미국 대표 유동성 종목 일부만 탐색했습니다(전체 미국 시장 종목 아님).",
-        "data_source": "us_core_fallback",
+        "limitation_reason": "토스 Open API 키 미설정으로 네이버 금융 거래대금·급등 상위 또는 대표 종목 폴백만 탐색했습니다(전체 시장 종목 아님).",
+        "data_source": "naver_finance_fallback",
         "fetched_at": now_iso,
     }
 
 
-async def fetch_us_daily_candles_fallback(symbol: str, days: int = 120) -> List[Dict[str, Any]]:
-    """토스 Open API 미설정 시 Yahoo Finance 공개 차트 엔드포인트로 미국 일봉을 조회합니다."""
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1y&interval=1d"
-    try:
-        async with httpx.AsyncClient(timeout=8.0, headers=HEADERS) as client:
-            resp = await client.get(url)
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        result = (payload.get("chart") or {}).get("result") or []
-        if not result:
-            return []
-        node = result[0]
-        timestamps = node.get("timestamp") or []
-        quote = ((node.get("indicators") or {}).get("quote") or [{}])[0]
-        opens = quote.get("open") or []
-        highs = quote.get("high") or []
-        lows = quote.get("low") or []
-        closes = quote.get("close") or []
-        volumes = quote.get("volume") or []
-
-        candles: List[Dict[str, Any]] = []
-        for idx, ts in enumerate(timestamps):
-            if idx >= len(closes) or closes[idx] is None:
-                continue
-            # Yahoo Finance 일봉 타임스탬프는 미국 동부시간(ET) 거래일 기준 바 시작 시각으로 가정해 변환합니다.
-            dt_et = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(ET_TZ)
-            candles.append(
-                {
-                    "date": dt_et.strftime("%Y-%m-%d"),
-                    "timestamp": dt_et.isoformat(),
-                    "open": float(opens[idx] or closes[idx]),
-                    "high": float(highs[idx] or closes[idx]),
-                    "low": float(lows[idx] or closes[idx]),
-                    "close": float(closes[idx]),
-                    "volume": int(volumes[idx] or 0),
-                }
-            )
-        return candles[-days:]
-    except Exception:
-        return []
-
-
 async def fetch_stock_news_with_meta(symbol: str, market: str = "KR") -> List[Dict[str, str]]:
-    """종목별 최근 뉴스(제목, 출처, 발행 시각)를 조회합니다. 미지원 시장은 빈 목록을 반환합니다."""
-    if market.upper() == "US":
-        return []
+    """종목별 최근 뉴스(제목, 출처, 발행 시각)를 조회합니다."""
     url = f"https://m.stock.naver.com/api/news/stock/{symbol}?pageSize=5&page=1"
     try:
         async with httpx.AsyncClient(timeout=6.0, headers=HEADERS) as client:

@@ -14,7 +14,7 @@ from app.models.trading import AccountSnapshot, OrderJournal, Position, SystemLo
 from app.services.runtime_config import ensure_defaults, get_runtime_config, update_runtime_config
 from app.strategy.engine import TradingEngine
 from app.strategy.indicators import validate_and_normalize_daily_candles
-from app.strategy.market_hours import ET, KST, clear_market_calendar_cache
+from app.strategy.market_hours import KST, clear_market_calendar_cache
 from app.strategy.risk import validate_quote_freshness
 
 
@@ -269,7 +269,6 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
             patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=candles)),
             patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=intraday_quote)),
             patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
-            patch.object(engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value=1350.0)),
             patch.object(engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
         ):
             res = await engine.run_scan_and_trade(db)
@@ -583,14 +582,14 @@ async def test_quote_origin_timestamp_and_daily_fallback_rejection(async_session
     assert ok1 is False
     assert "quote_timestamp" in reason1
 
-    # 2. 미국 일봉 종가 폴백 -> fetched_at이 방금 전이어도 비실시간으로 거부
-    us_fallback = QuoteData(
-        symbol="AAPL", name="AAPL", price=230.0, change_pct=1.0,
-        volume=100, trading_value=23_000.0, high=231.0, low=228.0, open_price=229.0,
-        source="yahoo_finance_fallback", fetched_at=now_dt, quote_timestamp=now_dt - timedelta(days=1),
-        is_realtime=False, price_basis="daily_close_fallback", timestamp_source="yahoo_daily_candle_bar",
+    # 2. 일봉 종가 폴백 -> fetched_at이 방금 전이어도 비실시간으로 거부
+    daily_fallback = QuoteData(
+        symbol="005930", name="삼성전자", price=50_000.0, change_pct=1.0,
+        volume=100, trading_value=5_000_000.0, high=51_000.0, low=49_000.0, open_price=49_500.0,
+        source="naver_finance_fallback", fetched_at=now_dt, quote_timestamp=now_dt - timedelta(days=1),
+        is_realtime=False, price_basis="daily_close_fallback", timestamp_source="naver_daily_candle_bar",
     )
-    ok2, reason2 = validate_quote_freshness(us_fallback, now=now_dt, stale_seconds=900)
+    ok2, reason2 = validate_quote_freshness(daily_fallback, now=now_dt, stale_seconds=900)
     assert ok2 is False
     assert "일봉 종가 폴백" in reason2
 

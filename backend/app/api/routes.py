@@ -401,7 +401,6 @@ class PaperCapitalSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     initial_capital_krw: Optional[float] = Field(default=None, ge=0.0)
-    initial_capital_usd: Optional[float] = Field(default=None, ge=0.0)
 
 
 class RiskConfigSchema(BaseModel):
@@ -426,9 +425,6 @@ class CostsConfigSchema(BaseModel):
     kr_fee_rate: Optional[float] = Field(default=None, ge=0.0, le=0.1)
     kr_sell_tax_rate: Optional[float] = Field(default=None, ge=0.0, le=0.1)
     kr_slippage_bps: Optional[float] = Field(default=None, ge=0.0, le=1000.0)
-    us_fee_rate: Optional[float] = Field(default=None, ge=0.0, le=0.1)
-    us_sell_fee_rate: Optional[float] = Field(default=None, ge=0.0, le=0.1)
-    us_slippage_bps: Optional[float] = Field(default=None, ge=0.0, le=1000.0)
 
 
 class UniverseConfigSchema(BaseModel):
@@ -441,7 +437,6 @@ class UniverseConfigSchema(BaseModel):
     exclude_managed: Optional[bool] = None
     min_history_days: Optional[int] = Field(default=None, ge=1, le=500)
     min_trading_value_krw: Optional[float] = Field(default=None, ge=0.0)
-    min_trading_value_usd: Optional[float] = Field(default=None, ge=0.0)
     max_atr_pct: Optional[float] = Field(default=None, ge=0.1, le=50.0)
     overheat_rsi: Optional[float] = Field(default=None, ge=50.0, le=100.0)
     overheat_disparity_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
@@ -645,12 +640,7 @@ async def get_dashboard_overview(
                 "avg_price": p.avg_price,
                 "current_price": p.current_price,
                 "peak_price": p.peak_price,
-                "pnl_krw": round(
-                    (p.current_price - p.avg_price)
-                    * p.quantity
-                    * (float(balance.get("fx_rate_krw_per_usd") or 1350.0) if (p.currency or "KRW") == "USD" else 1.0),
-                    0,
-                ),
+                "pnl_krw": round((p.current_price - p.avg_price) * p.quantity, 0),
                 "pnl_pct": round(((p.current_price / p.avg_price - 1.0) * 100.0) if p.avg_price > 0 else 0.0, 2),
                 "holding_days": max(0, (now_utc - (p.opened_at.replace(tzinfo=timezone.utc) if p.opened_at.tzinfo is None else p.opened_at)).days),
                 "max_holding_days": p.max_holding_days or int(cfg.get("risk", {}).get("max_holding_days", 15)),

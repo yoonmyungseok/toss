@@ -42,7 +42,6 @@ from app.strategy.indicators import compute_indicators, validate_and_normalize_d
 
 _ORIG_FETCH_RECENT_DISCLOSURES = fetch_recent_disclosures
 from app.strategy.market_hours import (
-    ET,
     KST,
     get_cached_market_calendar,
     get_market_session_status,
@@ -107,10 +106,10 @@ class TradingEngine:
         now_dt: datetime,
         session: Optional[Dict[str, Any]] = None,
     ) -> datetime:
-        """시장별(KR 09:00 KST / US 09:30 ET) 다음 정규장 개장 시각을 계산합니다."""
-        mkt = "US" if str(market).upper() == "US" else "KR"
-        tz = ET if mkt == "US" else KST
-        default_open_t = time(9, 30) if mkt == "US" else time(9, 0)
+        """국내(KR 09:00 KST) 다음 정규장 개장 시각을 계산합니다."""
+        mkt = "KR"
+        tz = KST
+        default_open_t = time(9, 0)
         local_dt = now_dt.astimezone(tz)
         is_holiday = bool((session or {}).get("is_holiday", False))
         session_open_str = (session or {}).get("open_time")
@@ -304,7 +303,7 @@ class TradingEngine:
             pos.current_price = quote.price
 
             if mkt not in calendar_cache:
-                cal_date = now.astimezone(ET if mkt == "US" else KST).date()
+                cal_date = now.astimezone(KST).date()
                 calendar_cache[mkt] = await get_cached_market_calendar(db, self.toss_broker, mkt, cal_date)
             session = get_market_session_status(mkt, now, toss_calendar=calendar_cache[mkt])
 
@@ -358,7 +357,7 @@ class TradingEngine:
 
                 is_market_closed = bool(session.get("is_holiday") or not session.get("is_regular_open", False))
                 eligible_after = self._next_regular_open_dt(mkt, now, session) if is_market_closed else None
-                slip_bps = float(cost_cfg.get("us_slippage_bps" if mkt == "US" else "kr_slippage_bps", 10.0))
+                slip_bps = float(cost_cfg.get("kr_slippage_bps", 10.0))
                 exec_assumption = (
                     "장 운영 외 시간 — 다음 거래일 정규장 개장 후 가용 시세로 모의 매도 대기 (즉시 체결 미보장)"
                     if is_market_closed
@@ -413,7 +412,6 @@ class TradingEngine:
 
         if isinstance(broker, PaperBroker):
             await broker.reconcile_pending_orders(db)
-            await broker.refresh_fx_rate(db)
         elif isinstance(broker, TossBroker):
             await broker.reconcile_live_orders(db)
 
@@ -527,7 +525,6 @@ class TradingEngine:
         corp_hold_reasons: Dict[str, str] = {}
         corp_status_map: Dict[str, Dict[str, Any]] = {}
         now_scan_utc = datetime.now(timezone.utc)
-        us_calendar: Optional[Dict[str, Any]] = None
 
         for mkt in markets:
             u_res = await scan_market_universe(
@@ -560,7 +557,6 @@ class TradingEngine:
 
             for item in scan_items:
                 sym = item["symbol"]
-                item_mkt = "US" if str(item.get("market", mkt)).upper() == "US" else "KR"
                 is_item_suspended = bool(item.get("trading_suspended", False)) or stock_info_map.get(sym, False)
                 if is_item_suspended and not item.get("trading_suspended", False):
                     item = {**item, "trading_suspended": True}
@@ -568,14 +564,13 @@ class TradingEngine:
                 warnings = []
                 if self.toss_broker._is_configured():
                     warnings = await self.toss_broker.get_stock_warnings(db, sym)
-                mkt_cal_for_cand = us_calendar if item_mkt == "US" else kr_calendar
                 ev = evaluate_candidate(
                     item,
                     candles,
                     warnings=warnings,
                     config=u_cfg,
                     now=now_scan_utc,
-                    toss_calendar=mkt_cal_for_cand,
+                    toss_calendar=kr_calendar,
                     enforce_recency=True,
                 )
                 if ev["selected"] or is_item_suspended:
@@ -583,7 +578,7 @@ class TradingEngine:
                     hold_reason = await self._inspect_corporate_action_guard(
                         db,
                         sym,
-                        item_mkt,
+                        "KR",
                         item_trading_suspended=is_item_suspended,
                         stock_info_map=stock_info_map,
                         disclosures_cache=disclosures_cache,
@@ -632,7 +627,6 @@ class TradingEngine:
         held_symbols = {p.symbol for p in open_positions}
         orders_placed: List[Dict[str, Any]] = []
         avail_krw = float(balance.get("cash_krw", 0.0))
-        avail_usd = float(balance.get("cash_usd", 0.0))
 
         for cand in evaluated_all:
             sym = cand["symbol"]
@@ -718,20 +712,16 @@ class TradingEngine:
                     if quote_fresh:
                         now_utc = datetime.now(timezone.utc)
                         now_kst = now_utc.astimezone(KST)
-                        mkt_cal = kr_calendar if mkt == "KR" else (
-                            us_calendar
-                            if us_calendar is not None
-                            else await get_cached_market_calendar(db, self.toss_broker, mkt, now_utc.astimezone(ET).date())
-                        )
+                        mkt_cal = kr_calendar
                         session = get_market_session_status(mkt, now_utc, toss_calendar=mkt_cal)
                         is_market_closed = bool(session.get("is_holiday") or not session.get("is_regular_open", False))
-                        slip_bps = float(cost_cfg.get("us_slippage_bps" if mkt == "US" else "kr_slippage_bps", 10.0))
+                        slip_bps = float(cost_cfg.get("kr_slippage_bps", 10.0))
 
                         # 후보 선정 가격(일봉 종가 cand["price"])과 모의 체결 기준가(실시간/현재가 quote.price) 분리
                         exec_ref_price = float(quote.price)
                         sizing_price = exec_ref_price * (1.0 + max(0.0, slip_bps) / 10000.0)
-                        avail_cash = avail_usd if cur == "USD" else avail_krw
-                        total_eq = float(balance.get("total_equity_usd" if cur == "USD" else "total_equity_krw", avail_cash))
+                        avail_cash = avail_krw
+                        total_eq = float(balance.get("total_equity_krw", avail_cash))
                         qty = calculate_order_quantity(
                             available_cash=avail_cash,
                             total_equity=total_eq,
@@ -914,12 +904,12 @@ class TradingEngine:
 
             mkt = (pos.market or infer_market(pos.symbol)).upper()
             if mkt not in calendar_cache:
-                cal_date = now_utc.astimezone(ET if mkt == "US" else KST).date()
+                cal_date = now_utc.astimezone(KST).date()
                 calendar_cache[mkt] = await get_cached_market_calendar(db, self.toss_broker, mkt, cal_date)
             session = get_market_session_status(mkt, now_utc, toss_calendar=calendar_cache[mkt])
             is_market_closed = bool(session.get("is_holiday") or not session.get("is_regular_open", False))
             eligible_after = self._next_regular_open_dt(mkt, now_utc, session) if is_market_closed else None
-            slip_bps = float(cost_cfg.get("us_slippage_bps" if mkt == "US" else "kr_slippage_bps", 10.0))
+            slip_bps = float(cost_cfg.get("kr_slippage_bps", 10.0))
 
             if isinstance(broker, PaperBroker):
                 exec_assumption = (
@@ -1129,7 +1119,7 @@ class TradingEngine:
             symbol=symbol,
             market=mkt,
             candles=candles,
-            initial_cash=float(cfg.get("paper_capital", {}).get("initial_capital_usd" if mkt == "US" else "initial_capital_krw", 100_000.0)),
+            initial_cash=float(cfg.get("paper_capital", {}).get("initial_capital_krw", 100_000.0)),
             risk_cfg=candidate_risk or cur_risk,
             cost_cfg=cfg.get("costs", {}),
             screener_cfg=cfg.get("universe", {}),

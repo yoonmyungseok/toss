@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-from app.strategy.market_hours import ET, KST, get_market_session_status, is_market_holiday
+from app.strategy.market_hours import KST, get_market_session_status, is_market_holiday
 
 
 def _parse_candle_date(raw_date: Any) -> Optional[date]:
@@ -33,7 +33,7 @@ def _latest_expected_trading_date(
     toss_calendar: Optional[Dict[str, Any]] = None,
 ) -> date:
     """현재 시장 세션 상태를 기준으로 기대되는 가장 최근 확정 일봉 날짜를 계산합니다."""
-    m = "US" if market.upper() == "US" else "KR"
+    m = "KR"
     if session.get("daily_candle_confirmed") and not session.get("is_holiday"):
         return local_dt.date()
     cur = local_dt.date() - timedelta(days=1)
@@ -49,7 +49,7 @@ def _count_trading_days_between(market: str, start_exclusive: date, end_inclusiv
     """두 날짜 사이의 평일/비휴장 거래일 수를 계산합니다(추정 휴장일 테이블 기준)."""
     if end_inclusive <= start_exclusive:
         return 0
-    m = "US" if market.upper() == "US" else "KR"
+    m = "KR"
     count = 0
     cur = start_exclusive + timedelta(days=1)
     # 과도한 루프 방지를 위해 최대 30일 이내로 제한
@@ -77,10 +77,10 @@ def validate_and_normalize_daily_candles(
 ) -> Dict[str, Any]:
     """
     일봉 목록의 날짜 형식, 오름차순 정렬, 중복, 장중 미확정 여부 및 최신성을 검증합니다.
-    가정: 국내 폴백(네이버 fchart)은 KST 거래일, 미국 폴백(Yahoo Finance)은 ET 거래일 기준 날짜로 해석합니다.
+    가정: 국내 일봉(토스 Open API / 네이버 fchart)은 KST 거래일 기준 날짜로 해석합니다.
     """
-    m = "US" if market.upper() == "US" else "KR"
-    tz = ET if m == "US" else KST
+    m = "KR"
+    tz = KST
     now_dt = now or datetime.now(timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=timezone.utc)

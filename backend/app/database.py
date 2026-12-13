@@ -54,11 +54,6 @@ def _migrate_missing_columns(sync_conn) -> None:
     """기존 SQLite DB와의 호환성을 위해 새로 추가된 컬럼이 없으면 안전하게 추가합니다."""
     migrations = {
         "account_snapshots": [
-            ("cash_usd", "FLOAT DEFAULT 100.0"),
-            ("stock_eval_usd", "FLOAT DEFAULT 0.0"),
-            ("total_equity_usd", "FLOAT DEFAULT 100.0"),
-            ("fx_rate_krw_per_usd", "FLOAT DEFAULT 1350.0"),
-            ("fx_updated_at", "DATETIME"),
             ("circuit_breaker_triggered", "BOOLEAN DEFAULT 0"),
         ],
         "positions": [

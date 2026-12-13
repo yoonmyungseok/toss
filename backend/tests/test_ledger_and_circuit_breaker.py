@@ -66,7 +66,6 @@ async def test_sticky_circuit_breaker_after_prev_day_profit_and_restart(async_se
 
         engine1 = TradingEngine()
         with (
-            patch.object(engine1.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
             patch.object(engine1.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
         ):
             res1 = await engine1.run_scan_and_trade(db, force_ignore_hours=True)
@@ -96,7 +95,6 @@ async def test_sticky_circuit_breaker_after_prev_day_profit_and_restart(async_se
 
         engine2 = TradingEngine()
         with (
-            patch.object(engine2.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
             patch.object(engine2.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
         ):
             res2 = await engine2.run_scan_and_trade(db_restarted, force_ignore_hours=True)
@@ -276,7 +274,6 @@ async def test_run_scan_and_trade_reevaluates_held_positions_and_triggers_sticky
         with (
             patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=drop_quote)),
             patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
-            patch.object(engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
             patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
         ):
             res = await engine.run_scan_and_trade(db, force_ignore_hours=True)
@@ -310,7 +307,6 @@ async def test_run_scan_and_trade_reevaluates_held_positions_and_triggers_sticky
         with (
             patch.object(engine2.paper_broker, "get_quote", new=AsyncMock(return_value=recover_quote)),
             patch.object(engine2.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
-            patch.object(engine2.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
             patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
         ):
             res2 = await engine2.run_scan_and_trade(db2, force_ignore_hours=True)
@@ -356,7 +352,6 @@ async def test_run_scan_and_trade_holds_new_buys_when_held_quote_missing(async_s
         with (
             patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=None)),
             patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
-            patch.object(engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value={"rate": 1350.0})),
             patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
             patch("app.strategy.engine.scan_market_universe", new=AsyncMock(return_value=empty_universe)),
         ):

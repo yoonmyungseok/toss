@@ -496,8 +496,8 @@ class TossBroker(BrokerInterface):
         market: str = "KR",
         date_str: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """국내(KR) 또는 해외(US) 장 운영 캘린더를 조회합니다."""
-        m = "US" if market.upper() == "US" else "KR"
+        """국내(KR) 장 운영 캘린더를 조회합니다."""
+        m = "KR"
         params = {"date": date_str} if date_str else None
         data = await self._request(
             db,

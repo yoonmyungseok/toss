@@ -20,7 +20,7 @@ from app.services.runtime_config import get_runtime_config, update_runtime_confi
 from app.services.security import mask_identifier, sanitize_ai_payload, sanitize_text_for_logs
 from app.strategy.backtest import run_split_backtest
 from app.strategy.engine import TradingEngine
-from app.strategy.market_hours import get_market_session_status, is_market_holiday, is_us_dst
+from app.strategy.market_hours import get_market_session_status, is_market_holiday
 from app.strategy.risk import check_position_exit, evaluate_safety_status
 from app.strategy.screener import evaluate_candidate
 
@@ -141,18 +141,15 @@ async def test_gemini_failure_marks_unconfirmed_without_blocking():
     await engine.dispose()
 
 
-def test_market_hours_holiday_and_us_dst():
-    """국내·미국 휴장일 및 미국 서머타임(EDT vs EST) 반영을 검증합니다."""
-    summer_utc = datetime(2026, 7, 15, 14, 0, tzinfo=timezone.utc)  # 10:00 EDT
-    winter_utc = datetime(2026, 1, 15, 15, 0, tzinfo=timezone.utc)  # 10:00 EST
-    assert is_us_dst(summer_utc) is True
-    assert is_us_dst(winter_utc) is False
-
-    s_summer = get_market_session_status("US", summer_utc)
-    s_winter = get_market_session_status("US", winter_utc)
-    assert "서머타임" in s_summer["session_kst_desc"]
-    assert "동절기" in s_winter["session_kst_desc"]
-    assert s_summer["is_regular_open"] is True
+def test_market_hours_holiday():
+    """국내 정규장 운영 시간 및 휴장일 판정을 검증합니다."""
+    kr_open_utc = datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc)  # 10:00 KST (월)
+    kr_closed_utc = datetime(2026, 12, 14, 7, 0, tzinfo=timezone.utc)  # 16:00 KST (월)
+    s_open = get_market_session_status("KR", kr_open_utc)
+    s_closed = get_market_session_status("KR", kr_closed_utc)
+    assert s_open["is_regular_open"] is True
+    assert s_closed["is_regular_open"] is False
+    assert "09:00 ~ 15:30 KST" in s_open["session_kst_desc"]
 
     # 토스 캘린더 integrated=None 이면 휴장일
     hol, reason = is_market_holiday("KR", datetime(2026, 12, 14).date(), toss_calendar={"integrated": None})
@@ -175,62 +172,65 @@ def test_screener_filters_and_exclusions():
     assert "거래정지" in susp["selection_reason"]
 
     # 3. ETF 제외 기본값
-    etf = evaluate_candidate({"symbol": "SPY", "name": "SPDR ETF", "market": "US", "security_type": "FOREIGN_ETF"}, candles_ok)
+    etf = evaluate_candidate({"symbol": "069500", "name": "KODEX 200", "market": "KR", "security_type": "ETF"}, candles_ok)
     assert etf["selected"] is False
     assert "상품 유형" in etf["selection_reason"]
 
     # 4. 데이터 부족
-    short = evaluate_candidate({"symbol": "AAPL", "name": "Apple", "market": "US"}, _make_candles(20))
+    short = evaluate_candidate({"symbol": "005930", "name": "삼성전자", "market": "KR"}, _make_candles(20))
     assert short["selected"] is False
     assert "이력 부족" in short["selection_reason"]
 
 
 @pytest.mark.asyncio
 async def test_paper_partial_fill_idempotency_and_reconcile():
-    """부분 체결, 재시작 후 재조정, 중복 이벤트 멱등성, KRW/USD 분리를 검증합니다."""
+    """부분 체결, 재시작 후 재조정, 중복 이벤트 멱등성을 검증합니다."""
     engine, session_factory = await _make_memory_db()
     async with session_factory() as db:
         paper = PaperBroker()
-        # 1. 미국 주식 부분 체결 (4주 중 50% -> 2주 체결)
+        # 1. 국내 주식 부분 체결 (4주 중 50% -> 2주 체결)
         res1 = await paper.place_order(
-            db, "AAPL", "Apple", "BUY", 4, 20.0,
-            market="US", idempotency_key="idem-us-1", fill_ratio=0.5,
+            db, "005930", "삼성전자", "BUY", 4, 10_000.0,
+            market="KR", idempotency_key="idem-kr-1", fill_ratio=0.5,
         )
         assert res1.status == "PARTIAL"
         assert res1.quantity == 2
 
         # 2. 동일 idempotency_key 재요청 시 중복 반영 차단
         res_dup = await paper.place_order(
-            db, "AAPL", "Apple", "BUY", 4, 20.0,
-            market="US", idempotency_key="idem-us-1", fill_ratio=0.5,
+            db, "005930", "삼성전자", "BUY", 4, 10_000.0,
+            market="KR", idempotency_key="idem-kr-1", fill_ratio=0.5,
         )
         assert "중복" in res_dup.message
 
-        # 3. 재시작 후 미체결 잔여 수량 재조정 (미국 정규장 개장 시각 + 신선한 시세)
-        us_open_utc = datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc)
+        # 3. 재시작 후 미체결 잔여 수량 재조정 (국내 정규장 개장 시각 + 스냅샷 기준일 일치 + 신선한 시세)
+        kr_open_utc = datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc)  # 10:00 KST (월)
+        snap = await paper._ensure_ledger(db)
+        snap.date_str = "2026-12-14"
+        await db.commit()
+
         mock_quote = QuoteData(
-            symbol="AAPL",
-            name="Apple",
-            price=20.0,
+            symbol="005930",
+            name="삼성전자",
+            price=10_000.0,
             change_pct=0.0,
             volume=100_000,
-            trading_value=2_000_000.0,
-            high=20.0,
-            low=20.0,
-            open_price=20.0,
+            trading_value=1_000_000_000.0,
+            high=10_000.0,
+            low=10_000.0,
+            open_price=10_000.0,
             source="mock",
-            fetched_at=us_open_utc,
-            quote_timestamp=us_open_utc,
+            fetched_at=kr_open_utc,
+            quote_timestamp=kr_open_utc,
             is_realtime=True,
             price_basis="realtime",
         )
         with patch.object(paper, "get_quote", new=AsyncMock(return_value=mock_quote)):
-            reconciled = await paper.reconcile_pending_orders(db, now=us_open_utc)
+            reconciled = await paper.reconcile_pending_orders(db, now=kr_open_utc)
             assert reconciled == 1
 
         bal = await paper.get_balance(db)
-        assert bal["cash_usd"] < 100.0
-        assert bal["cash_krw"] == 100000.0  # 원화 잔고는 분리되어 영향 없음
+        assert bal["cash_krw"] < 100000.0
     await engine.dispose()
 
 
@@ -330,12 +330,11 @@ async def test_force_ignore_hours_does_not_bypass_safety_guards():
                 ),
             ),
             patch.object(tr_engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
-            patch.object(tr_engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value=1400.0)),
             patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
             patch.object(
                 tr_engine.paper_broker,
                 "get_balance",
-                new=AsyncMock(return_value={"cash_krw": 1_000_000.0, "cash_usd": 0.0, "total_equity_krw": 1_000_000.0, "daily_pnl_pct": 0.0}),
+                new=AsyncMock(return_value={"cash_krw": 1_000_000.0, "total_equity_krw": 1_000_000.0, "daily_pnl_pct": 0.0}),
             ),
         ):
             # 1. new_buy_enabled=False -> 매수 0건

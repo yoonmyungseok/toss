@@ -90,13 +90,12 @@ async def test_run_scan_and_trade_blocks_corporate_action_split_and_trading_susp
             patch("app.strategy.engine.send_telegram", new=tg_mock),
             patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=candles_ok)),
             patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
-            patch.object(engine.paper_broker, "refresh_fx_rate", new=AsyncMock(return_value=1350.0)),
             patch.object(engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
             patch.object(engine.paper_broker, "place_order", new=place_order_mock),
             patch.object(
                 engine.paper_broker,
                 "get_balance",
-                new=AsyncMock(return_value={"cash_krw": 5_000_000.0, "cash_usd": 0.0, "total_equity_krw": 5_000_000.0, "daily_pnl_pct": 0.0}),
+                new=AsyncMock(return_value={"cash_krw": 5_000_000.0, "total_equity_krw": 5_000_000.0, "daily_pnl_pct": 0.0}),
             ),
         ):
             res = await engine.run_scan_and_trade(db, force_ignore_hours=True)
