@@ -27,24 +27,26 @@ fi
 
 echo "▶ 백엔드 + 대시보드 프로덕션 서버 백그라운드 기동 중..."
 cd "$ROOT_DIR/backend"
-HOST="${HOST:-}"
-PORT="${PORT:-}"
-if [[ -z "$HOST" && -f "$ROOT_DIR/backend/.env" ]]; then
-  HOST="$(grep -E '^HOST=' "$ROOT_DIR/backend/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"'\''' || true)"
+HOST_ENV="$(printenv HOST 2>/dev/null || true)"
+PORT_ENV="$(printenv PORT 2>/dev/null || true)"
+BIND_HOST="${HOST_ENV:-}"
+BIND_PORT="${PORT_ENV:-}"
+if [[ -z "$BIND_HOST" && -f "$ROOT_DIR/backend/.env" ]]; then
+  BIND_HOST="$(grep -E '^HOST=' "$ROOT_DIR/backend/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"'\''' || true)"
 fi
-if [[ -z "$PORT" && -f "$ROOT_DIR/backend/.env" ]]; then
-  PORT="$(grep -E '^PORT=' "$ROOT_DIR/backend/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"'\''' || true)"
+if [[ -z "$BIND_PORT" && -f "$ROOT_DIR/backend/.env" ]]; then
+  BIND_PORT="$(grep -E '^PORT=' "$ROOT_DIR/backend/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"'\''' || true)"
 fi
-HOST="${HOST:-127.0.0.1}"
-PORT="${PORT:-8000}"
-LOG_TO_CONSOLE=false nohup .venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT" --workers 1 >> "$BOOT_LOG_FILE" 2>&1 &
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
+BIND_PORT="${BIND_PORT:-8000}"
+LOG_TO_CONSOLE=false nohup .venv/bin/uvicorn app.main:app --host "$BIND_HOST" --port "$BIND_PORT" --workers 1 >> "$BOOT_LOG_FILE" 2>&1 &
 NEW_PID=$!
 echo "$NEW_PID" > "$PID_FILE"
 
 sleep 2
 if kill -0 "$NEW_PID" 2>/dev/null; then
   echo "✅ 기동 완료 (PID: $NEW_PID)"
-  echo "   - 대시보드: http://localhost:$PORT"
+  echo "   - 대시보드: http://localhost:$BIND_PORT (bind: $BIND_HOST:$BIND_PORT)"
   echo "   - 로그 확인: tail -f $LOG_FILE"
 else
   echo "❌ 기동 실패. 로그를 확인하세요: $BOOT_LOG_FILE / $LOG_FILE"
