@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import threading
-import time
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
@@ -11,8 +9,6 @@ import pytest
 from app.ai.base import strip_thinking_and_fences, truncate_prompt
 from app.ai.gemini_provider import GeminiProvider
 from app.ai.gemini_telemetry import GeminiTelemetry
-from app.ai.local_llm_provider import LocalLLMProvider
-from app.ai.local_llm_telemetry import LocalLLMTelemetry
 from app.ai.router import AIRouter
 
 
@@ -94,84 +90,10 @@ def test_gemini_header_auth_thinking_400_retry_and_quota_guard(tmp_path):
     assert "thinkingConfig" not in calls[2]["json"]["generationConfig"]
 
 
-def test_ollama_ttl_cache_think_strip_num_ctx_and_lock(tmp_path):
-    tags_calls = 0
-    chat_payloads: List[Dict[str, Any]] = []
-    active_calls = 0
-    max_concurrent = 0
-    lock_check = threading.Lock()
-    session = MagicMock()
-
-    def _get(url: str, timeout=None):
-        nonlocal tags_calls
-        tags_calls += 1
-        return _make_resp(200, {"models": [{"name": "qwen3.5:9b"}]})
-
-    def _post(url: str, json=None, timeout=None):
-        nonlocal active_calls, max_concurrent
-        with lock_check:
-            active_calls += 1
-            max_concurrent = max(max_concurrent, active_calls)
-        time.sleep(0.05)
-        chat_payloads.append(json)
-        with lock_check:
-            active_calls -= 1
-        return _make_resp(
-            200,
-            {
-                "message": {"content": "<think>internal reasoning</think>\n```markdown\n# 보고서\n정상 요약\n```"},
-                "prompt_eval_count": 100,
-                "eval_count": 30,
-            },
-        )
-
-    session.get.side_effect = _get
-    session.post.side_effect = _post
-
-    telemetry = LocalLLMTelemetry(tmp_path / "ollama.json")
-    provider = LocalLLMProvider(
-        model="qwen3.5:9b",
-        num_ctx=8192,
-        health_ttl_sec=60.0,
-        telemetry=telemetry,
-        session=session,
-    )
-
-    # Run two concurrent calls; global _INFERENCE_SERIAL_LOCK must serialize them (max_concurrent == 1)
-    results = []
-
-    def _worker():
-        results.append(provider.generate_text("daily report", task="daily_quant_report"))
-
-    t1 = threading.Thread(target=_worker)
-    t2 = threading.Thread(target=_worker)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-
-    assert len(results) == 2
-    assert all(r.ok for r in results)
-    assert max_concurrent == 1
-    assert tags_calls <= 2  # Cached across 60s TTL (at most 1-2 initial checks)
-    assert chat_payloads[0]["options"]["num_ctx"] == 8192
-    assert chat_payloads[0]["think"] is False
-    assert "<think>" not in results[0].value
-    assert "정상 요약" in results[0].value
-
-
 @pytest.mark.asyncio
 async def test_ai_router_fail_closed_decide_trade_and_fail_open_report(tmp_path):
-    # Unconfigured Gemini -> decide_trade MUST fail-closed (HOLD, confidence 0.0) even if Ollama is online
-    ol_session = MagicMock()
-    ol_session.get.return_value = _make_resp(200, {"models": [{"name": "qwen3.5:9b"}]})
-    ol_session.post.return_value = _make_resp(
-        200,
-        {"message": {"content": "# 일일 리포트\n양호"}, "prompt_eval_count": 10, "eval_count": 5},
-    )
     router = AIRouter(
         gemini=GeminiProvider("", telemetry=GeminiTelemetry(tmp_path / "g.json")),
-        ollama=LocalLLMProvider(enabled=True, telemetry=LocalLLMTelemetry(tmp_path / "ol.json"), session=ol_session),
     )
 
     decision, provider_tag = await router.decide_trade(
@@ -188,9 +110,8 @@ async def test_ai_router_fail_closed_decide_trade_and_fail_open_report(tmp_path)
     assert provider_tag.startswith("fail_closed(")
 
     content, model_used, err = await router.generate_report(db=None, prompt="리포트 작성", operation="daily_quant_report")
-    assert err == ""
-    assert "일일 리포트" in content
-    assert model_used == "qwen3.5:9b"
+    assert content is None
+    assert "gemini=" in err
 
 
 def test_strip_thinking_and_truncate_helpers():
@@ -206,7 +127,6 @@ async def test_explain_candidate_failure_marks_unconfirmed_without_blocking(tmp_
     """explain_candidate 실패 시 상태를 '미확인'으로 기록하고 정량 매매 파이프라인을 차단하지 않음을 검증합니다."""
     router = AIRouter(
         gemini=GeminiProvider("", telemetry=GeminiTelemetry(tmp_path / "g.json")),
-        ollama=LocalLLMProvider(enabled=False, telemetry=LocalLLMTelemetry(tmp_path / "ol.json")),
     )
     expl = await router.explain_candidate(
         db=None,

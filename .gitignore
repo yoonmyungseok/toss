@@ -24,6 +24,9 @@ backups/
 logs/
 *.log
 .doc-watch.log
+.doc-watch-status.json
+.doc-watch.lock
+.doc-watch-*
 *.pid
 .toss_trader.pid
 backend/data/

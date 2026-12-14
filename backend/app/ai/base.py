@@ -27,7 +27,7 @@ class ProviderResult:
 
 @runtime_checkable
 class AIProvider(Protocol):
-    """Common contract for Gemini and Local LLM providers."""
+    """Gemini 공급자의 공통 응답 계약입니다."""
 
     def generate_json(
         self,

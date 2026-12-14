@@ -239,7 +239,7 @@ export const ReportsTab: React.FC = () => {
             className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            {generating ? "Ollama 작성 중..." : "Ollama(qwen3.5:9b) 보고서 생성"}
+            {generating ? "AI 보고서 작성 중..." : "AI 보고서 생성"}
           </button>
         </div>
       </div>

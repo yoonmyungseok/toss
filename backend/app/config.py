@@ -68,16 +68,6 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
-    # Local LLM (Ollama)
-    OLLAMA_BASE_URL: str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "qwen3.5:9b"
-    LOCAL_LLM_ENABLED: bool = True
-    LOCAL_LLM_TIMEOUT_SEC: float = 25.0
-    LOCAL_LLM_NUM_CTX: int = 8192
-    LOCAL_LLM_KEEP_ALIVE: str = "5m"
-
-    # AI Routing & Telemetry
-    ANALYSIS_24H_PREFER_LOCAL_LLM: bool = False
     AI_TELEMETRY_DIR: str = "data"
 
     # Telegram

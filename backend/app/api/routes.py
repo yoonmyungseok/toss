@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
-import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import case, func, or_, select
@@ -88,17 +87,6 @@ def _calc_quota_reset(tz_name: str, tz_label: str, now_utc: datetime) -> Dict[st
         "label": f"{reset_kst.strftime('%H:%M')} KST",
         "remaining_text": f"{hours}시간 {minutes}분 후 리셋",
     }
-
-
-async def _check_ollama_online() -> bool:
-    """Quick health check for local Ollama daemon without blocking dashboard load."""
-    base = settings.OLLAMA_BASE_URL.rstrip("/")
-    try:
-        async with httpx.AsyncClient(timeout=0.5) as client:
-            resp = await client.get(f"{base}/api/tags")
-            return resp.status_code == 200
-    except Exception:
-        return False
 
 
 def _is_key_configured(value: str) -> bool:
@@ -226,7 +214,6 @@ async def _build_telemetry_summary(db: AsyncSession) -> tuple[Dict[str, Any], Di
             }
         )
 
-    ollama_online = await _check_ollama_online()
     toss_configured = _is_key_configured(settings.TOSS_API_KEY) and _is_key_configured(settings.TOSS_API_SECRET)
     provider_specs: Dict[str, Dict[str, Any]] = {
         "gemini": {
@@ -238,16 +225,6 @@ async def _build_telemetry_summary(db: AsyncSession) -> tuple[Dict[str, Any], Di
             "endpoint": "generativelanguage.googleapis.com",
             "timeout_s": 25,
             "quota_reset": _calc_quota_reset("America/Los_Angeles", "PT", now_utc),
-        },
-        "ollama": {
-            "daily_limit": 0,
-            "daily_token_limit": 0,
-            "primary_model": settings.OLLAMA_MODEL,
-            "configured": True,
-            "online": ollama_online,
-            "endpoint": settings.OLLAMA_BASE_URL.replace("http://", "").replace("https://", ""),
-            "timeout_s": 120,
-            "quota_reset": None,
         },
         "toss": {
             "daily_limit": 0,
@@ -451,7 +428,6 @@ class AIConfigSchema(BaseModel):
     primary_decision: Optional[str] = None
     enable_fallback: Optional[bool] = None
     min_buy_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    ollama_report_enabled: Optional[bool] = None
     min_call_interval_sec: Optional[float] = Field(default=None, ge=0.0, le=300.0)
     max_calls_per_cycle: Optional[int] = Field(default=None, ge=1, le=50)
 
@@ -591,25 +567,9 @@ async def get_dashboard_overview(
         except Exception:
             return default
 
-    ollama_tel = telemetry.get("ollama", {})
-    ollama_online = bool(ollama_tel.get("online", False))
-    ollama_recent = ollama_tel.get("recent_event") or {}
-    ollama_last_err = (
-        ollama_tel.get("top_error")
-        or (ollama_recent.get("error_message") if ollama_recent and not ollama_recent.get("success", True) else None)
-        or None
-    )
     integration_health = {
         "opendart": get_opendart_health(),
         "telegram": get_telegram_health(),
-        "ollama": {
-            "configured": bool(ollama_tel.get("configured", True)),
-            "online": ollama_online,
-            "ok": ollama_online,
-            "last_error": ollama_last_err or (None if ollama_online else "Ollama 서버 응답 없음"),
-            "last_error_at": None,
-            "model": settings.OLLAMA_MODEL,
-        },
     }
 
     return {
@@ -1054,7 +1014,7 @@ async def list_reports(
 
 @router.post("/reports/generate")
 async def generate_reports(req: ReportGenReq, db: AsyncSession = Depends(get_db)):
-    reps = await trading_engine.generate_ollama_reports(db, target_symbol=req.symbol)
+    reps = await trading_engine.generate_ai_reports(db, target_symbol=req.symbol)
     return {"generated": len(reps), "ids": [r.id for r in reps]}
 
 

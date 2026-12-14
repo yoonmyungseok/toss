@@ -40,7 +40,7 @@ async def _job_refresh_context():
 
 async def _job_daily_reports():
     async with AsyncSessionLocal() as db:
-        await trading_engine.generate_ollama_reports(db)
+        await trading_engine.generate_ai_reports(db)
 
 
 async def _job_prune_system_logs():

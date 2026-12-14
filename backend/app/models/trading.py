@@ -132,7 +132,7 @@ class AITelemetry(Base):
     __tablename__ = "ai_telemetry"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    provider: Mapped[str] = mapped_column(String(32), index=True)  # gemini | ollama | toss
+    provider: Mapped[str] = mapped_column(String(32), index=True)  # gemini | toss
     operation: Mapped[str] = mapped_column(String(64))
     model: Mapped[str] = mapped_column(String(64), default="")
     latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
@@ -193,5 +193,5 @@ class Report(Base):
     stock_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     title: Mapped[str] = mapped_column(String(256))
     content_md: Mapped[str] = mapped_column(Text)
-    model_used: Mapped[str] = mapped_column(String(64), default="qwen3.5:9b")
+    model_used: Mapped[str] = mapped_column(String(64), default="gemini")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

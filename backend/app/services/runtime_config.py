@@ -65,7 +65,6 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
         "primary_decision": "gemini",
         "enable_fallback": True,
         "min_buy_confidence": 0.65,
-        "ollama_report_enabled": True,
         "min_call_interval_sec": 3.0,
         "max_calls_per_cycle": 5,
     },

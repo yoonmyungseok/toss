@@ -403,16 +403,6 @@ export const ControlAndSettingsTab: React.FC<Props> = ({ activeMode, newBuyEnabl
                   />
                   <span>AI 장애 시 자동 폴백 허용</span>
                 </label>
-                <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-slate-200">
-                  <input
-                    type="checkbox"
-                    checked={config.ai?.ollama_report_enabled ?? true}
-                    onChange={(e) =>
-                      setConfig({ ...config, ai: { ...config.ai, ollama_report_enabled: e.target.checked } })
-                    }
-                  />
-                  <span>장 마감 후 Ollama 보고서 자동 생성</span>
-                </label>
               </div>
             </div>
           )}
@@ -541,7 +531,7 @@ export const ControlAndSettingsTab: React.FC<Props> = ({ activeMode, newBuyEnabl
               <div className="font-semibold text-indigo-300">AI 3중 파이프라인</div>
               <p className="mt-1.5 leading-relaxed text-slate-400">
                 {config.ai?.primary_screener?.toUpperCase()} 1차 스크리닝 → {config.ai?.primary_decision?.toUpperCase()}{" "}
-                최종 심사 (최소 신뢰도 {config.ai?.min_buy_confidence}), 장 마감 후 Ollama 보고서 작성.
+                최종 심사 (최소 신뢰도 {config.ai?.min_buy_confidence}), 장 마감 후 AI 보고서 작성.
               </p>
             </div>
           </div>

@@ -92,11 +92,6 @@ async def test_paper_broker_buy_and_sell():
 
 @pytest.mark.asyncio
 async def test_telemetry_summary_aggregation(monkeypatch):
-    async def _fake_ollama() -> bool:
-        return False
-
-    monkeypatch.setattr("app.api.routes._check_ollama_online", _fake_ollama)
-
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -125,22 +120,13 @@ async def test_telemetry_summary_aggregation(monkeypatch):
                     fallback_used=True,
                     error_message="HTTP 429: rate limit exceeded",
                 ),
-                AITelemetry(
-                    provider="ollama",
-                    operation="daily_quant_report",
-                    model="qwen3.5:9b",
-                    latency_ms=4500.0,
-                    prompt_tokens=500,
-                    completion_tokens=300,
-                    success=True,
-                ),
             ]
         )
         await db.commit()
 
         telemetry, meta = await _build_telemetry_summary(db)
         assert "reference_date" in meta
-        assert set(telemetry.keys()) == {"gemini", "ollama", "toss"}
+        assert set(telemetry.keys()) == {"gemini", "toss"}
 
         gemini = telemetry["gemini"]
         assert gemini["today_calls"] == 2
@@ -151,12 +137,5 @@ async def test_telemetry_summary_aggregation(monkeypatch):
         assert gemini["recent_event"]["operation"] == "decide_trade"
         assert gemini["models"][0]["model"] == "gemini-3.5-flash-lite"
         assert gemini["models"][0]["errors"] == 1
-
-        ollama = telemetry["ollama"]
-        assert ollama["online"] is False
-        assert ollama["today_calls"] == 1
-        assert ollama["operations"][0]["operation"] == "daily_quant_report"
-        assert ollama["today_prompt_tokens"] == 500
-        assert ollama["today_completion_tokens"] == 300
 
     await engine.dispose()

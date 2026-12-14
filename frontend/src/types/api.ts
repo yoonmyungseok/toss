@@ -19,7 +19,6 @@ export interface IntegrationStatus {
 export interface IntegrationHealth {
   opendart: IntegrationStatus;
   telegram: IntegrationStatus;
-  ollama: IntegrationStatus;
 }
 
 export interface ConnectionHealth {
@@ -336,7 +335,6 @@ export interface RuntimeConfig {
     primary_decision: string;
     enable_fallback: boolean;
     min_buy_confidence: number;
-    ollama_report_enabled: boolean;
     min_call_interval_sec: number;
     max_calls_per_cycle: number;
   };

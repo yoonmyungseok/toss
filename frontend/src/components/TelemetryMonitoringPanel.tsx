@@ -1,5 +1,5 @@
 import React from "react";
-import { Brain, Clock, Cpu, Zap } from "lucide-react";
+import { Zap } from "lucide-react";
 
 interface TelemetryModelStat {
   model: string;
@@ -145,11 +145,10 @@ const formatRecentEvent = (ev: TelemetryRecentEvent | null): string => {
 export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, referenceDate }) => {
   const toss = telemetry.toss || DEFAULT_PROVIDER("open-api", 0, 0);
   const gemini = telemetry.gemini || DEFAULT_PROVIDER("gemini-2.5-flash", 1000, 0);
-  const ollama = telemetry.ollama || DEFAULT_PROVIDER("qwen3.5:9b", 0, 0);
   const refDate = referenceDate || new Date().toISOString().slice(0, 10);
 
   return (
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+    <div className="grid grid-cols-1 gap-4">
       {/* Left Large Panel: API 일일 사용량 & 쿼터 모니터링 (Toss Open API + Gemini AI) */}
       <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -317,144 +316,6 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
         </div>
       </div>
 
-      {/* Right Column: Ollama */}
-      <div className="flex flex-col gap-4">
-        {/* 공용 로컬 LLM 일일 사용량 및 모니터링 */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
-                <Brain className="h-4 w-4 text-pink-400" /> 공용 로컬 LLM 일일 사용량 및 모니터링
-              </h3>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                보고서 전용 Ollama 가용 상태 · 일일 추론 누적 · 지연시간
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span
-                className={`flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                  ollama.online
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    : "border-rose-500/40 bg-rose-500/15 text-rose-300"
-                }`}
-              >
-                <span className={`h-1.5 w-1.5 rounded-full ${ollama.online ? "bg-emerald-400" : "bg-rose-400"}`} />
-                {ollama.online ? "Ollama 온라인" : "Ollama 오프라인"}
-              </span>
-              <span className="rounded-full border border-slate-700 bg-slate-950/80 px-2.5 py-0.5 text-[11px] text-slate-300">
-                {refDate} 기준
-              </span>
-            </div>
-          </div>
-
-          <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-            {/* Ollama Engine & Inference */}
-            <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="flex items-center gap-1.5 font-semibold text-slate-200">
-                  <Cpu className="h-3.5 w-3.5 text-sky-400" /> Ollama 엔진 · 추론
-                </span>
-                <div className="flex items-center gap-1">
-                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">보고서 전용</span>
-                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    {ollama.success_rate_pct.toFixed(1)}% 성공
-                  </span>
-                </div>
-              </div>
-
-              <div className="mt-2.5 flex items-baseline justify-between">
-                <span className="text-sm font-bold text-slate-100">{ollama.primary_model}</span>
-                <span className="text-lg font-bold text-slate-100">
-                  {fmtNum(ollama.today_calls)} <span className="text-xs font-normal text-slate-400">회</span>
-                </span>
-              </div>
-              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className="h-full rounded-full bg-emerald-400"
-                  style={{ width: `${ollama.today_calls > 0 ? ollama.success_rate_pct : 0}%` }}
-                />
-              </div>
-
-              <div className="mt-3 space-y-1.5 border-t border-slate-800/80 pt-2.5 text-[11px]">
-                <div className="flex justify-between">
-                  <span className="text-slate-400">성공 / 실패</span>
-                  <span className="text-slate-200">
-                    {ollama.today_success}회 / {ollama.today_errors}회
-                  </span>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <span className="shrink-0 text-slate-400">주요 오류</span>
-                  <span className="truncate text-slate-300">{ollama.top_error || "없음"}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">엔드포인트</span>
-                  <span className="text-slate-200">{ollama.endpoint || "localhost:11434"}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">누적 호출</span>
-                  <span className="text-slate-200">{fmtNum(ollama.calls)}회</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Latency & Per-Operation Breakdown */}
-            <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 font-semibold text-slate-200">
-                  <Clock className="h-3.5 w-3.5 text-slate-400" /> 응답 지연 · 용도별
-                </span>
-                <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300">
-                  타임아웃 {ollama.timeout_s}s
-                </span>
-              </div>
-
-              <div className="mt-2.5 flex items-end justify-between">
-                <div>
-                  <div className="text-[11px] text-slate-400">일일 평균 지연</div>
-                  <div className="text-lg font-bold text-slate-100">
-                    {(ollama.today_avg_latency_ms / 1000).toFixed(2)}{" "}
-                    <span className="text-xs font-normal text-slate-400">초</span>
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className="text-[11px] text-slate-400">최근 / 최대</div>
-                  <div className="font-semibold text-slate-200">
-                    {fmtSec(ollama.recent_latency_ms)} / {fmtSec(ollama.max_latency_ms)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-2.5 max-h-20 space-y-1 overflow-y-auto rounded-lg border border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5 text-[11px]">
-                {(ollama.operations || []).length === 0 ? (
-                  <div className="py-1 text-center text-slate-500">오늘 추론 내역 없음</div>
-                ) : (
-                  ollama.operations.map((op) => (
-                    <div key={op.operation} className="flex items-center justify-between">
-                      <span className="truncate text-slate-300">{opLabel(op.operation)}</span>
-                      <span className="shrink-0 font-semibold text-slate-100">{op.calls}회</span>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="mt-2.5 space-y-1 border-t border-slate-800/80 pt-2 text-[11px]">
-                <div className="flex justify-between">
-                  <span className="text-slate-400">누적 입·출력</span>
-                  <span className="text-slate-200">
-                    {fmtNum(ollama.today_prompt_tokens)} / {fmtNum(ollama.today_completion_tokens)} tok
-                  </span>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <span className="shrink-0 text-slate-400">
-                    최근 {ollama.recent_event ? `(${ollama.recent_event.time_kst})` : ""}
-                  </span>
-                  <span className="truncate text-slate-200">{formatRecentEvent(ollama.recent_event)}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   );
 };

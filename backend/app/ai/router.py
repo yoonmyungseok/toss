@@ -11,8 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.base import ProviderResult
 from app.ai.gemini_provider import GeminiProvider
 from app.ai.gemini_telemetry import GeminiTelemetry
-from app.ai.local_llm_provider import LocalLLMProvider
-from app.ai.local_llm_telemetry import LocalLLMTelemetry
 from app.config import settings
 from app.models.trading import AITelemetry
 from app.services.security import sanitize_ai_payload
@@ -46,28 +44,18 @@ _EXPLAIN_SCHEMA: Dict[str, Any] = {
 
 
 class AIRouter:
-    """Routes AI tasks across Gemini (Fail-Closed core + macro/screening) and Ollama (read-only fallback/reports)."""
+    """Gemini 요청과 실패 시 안전한 기본 동작을 관리합니다."""
 
     def __init__(
         self,
         *,
         gemini: Optional[GeminiProvider] = None,
-        ollama: Optional[LocalLLMProvider] = None,
     ) -> None:
         t_dir = Path(settings.AI_TELEMETRY_DIR)
         self.gemini = gemini or GeminiProvider(
             settings.GEMINI_API_KEY,
             preferred_model=settings.GEMINI_MODEL,
             telemetry=GeminiTelemetry(t_dir / "gemini_usage_daily.json"),
-        )
-        self.ollama = ollama or LocalLLMProvider(
-            base_url=settings.OLLAMA_BASE_URL,
-            model=settings.OLLAMA_MODEL,
-            enabled=settings.LOCAL_LLM_ENABLED,
-            num_ctx=settings.LOCAL_LLM_NUM_CTX,
-            keep_alive=settings.LOCAL_LLM_KEEP_ALIVE,
-            default_timeout=settings.LOCAL_LLM_TIMEOUT_SEC,
-            telemetry=LocalLLMTelemetry(t_dir / "local_llm_usage_daily.json"),
         )
         self._last_explain_call_ts: float = 0.0
 
@@ -111,25 +99,6 @@ class AIRouter:
             prompt,
             system_prompt=system_prompt,
             task=purpose,
-        )
-        await self._log_result(db, res, operation, fallback_used=fallback_used)
-        if res.ok:
-            return str(res.value), ""
-        return None, f"{res.error_kind}:{res.error_code}"
-
-    async def call_ollama(
-        self,
-        db: Optional[AsyncSession],
-        prompt: str,
-        system_prompt: str = "",
-        operation: str = "report",
-        fallback_used: bool = False,
-    ) -> Tuple[Optional[str], str]:
-        res = await asyncio.to_thread(
-            self.ollama.generate_text,
-            prompt,
-            system_prompt=system_prompt,
-            task=operation,
         )
         await self._log_result(db, res, operation, fallback_used=fallback_used)
         if res.ok:
@@ -239,20 +208,13 @@ class AIRouter:
         system_prompt: str = "",
         default_text: str = "시장 요약 데이터를 불러올 수 없습니다.",
     ) -> Tuple[str, str]:
-        """Fail-Open macro summary: Gemini(briefing) -> Ollama -> static default."""
+        """Gemini 실패 시 기본 시장 요약을 반환합니다."""
         gem_res = await asyncio.to_thread(
             self.gemini.generate_text, prompt, system_prompt=system_prompt, task="briefing"
         )
         await self._log_result(db, gem_res, "macro_briefing", fallback_used=False)
         if gem_res.ok:
             return str(gem_res.value), f"gemini({gem_res.model})"
-
-        ol_res = await asyncio.to_thread(
-            self.ollama.generate_text, prompt, system_prompt=system_prompt, task="macro_briefing"
-        )
-        await self._log_result(db, ol_res, "macro_briefing", fallback_used=True)
-        if ol_res.ok:
-            return str(ol_res.value), f"ollama({ol_res.model})"
 
         return default_text, "static_default"
 
@@ -264,32 +226,15 @@ class AIRouter:
         operation: str = "daily_quant_report",
         system_prompt: str = "",
     ) -> Tuple[Optional[str], str, str]:
-        """Generate reports with Fail-Open chain. Returns (content, model_used, err)."""
-        if operation == "stock_24h_report" and settings.ANALYSIS_24H_PREFER_LOCAL_LLM:
-            chain = ("ollama", "gemini")
-        else:
-            chain = ("gemini", "ollama")
-
-        errors = []
-        for idx, prov in enumerate(chain):
-            is_fb = idx > 0
-            if prov == "gemini":
-                res = await asyncio.to_thread(
-                    self.gemini.generate_text, prompt, system_prompt=system_prompt, task="briefing"
-                )
-            else:
-                res = await asyncio.to_thread(
-                    self.ollama.generate_text, prompt, system_prompt=system_prompt, task=operation,
-                    # 일일 보고서는 백그라운드 작업이므로 로컬 모델의 초기 로딩 시간을 허용합니다.
-                    timeout=90.0 if operation == "daily_quant_report" else None,
-                )
-            await self._log_result(db, res, operation, fallback_used=is_fb)
-            if res.ok:
-                return str(res.value), res.model or prov, ""
-            # 모든 공급자의 실패 원인을 보존해 마지막 폴백 오류가 앞선 오류를 덮지 않게 합니다.
-            errors.append(f"{prov}={res.error_kind}:{res.error_code}")
-
-        return None, "", "; ".join(errors)
+        """Gemini 보고서를 생성하고 실패 원인을 호출자에게 전달합니다."""
+        # 보고서 생성에 실패하면 호출자가 기본 양식을 저장합니다.
+        res = await asyncio.to_thread(
+            self.gemini.generate_text, prompt, system_prompt=system_prompt, task="briefing"
+        )
+        await self._log_result(db, res, operation)
+        if res.ok:
+            return str(res.value), res.model or "gemini", ""
+        return None, "", f"gemini={res.error_kind}:{res.error_code}"
 
     async def explain_candidate(
         self,

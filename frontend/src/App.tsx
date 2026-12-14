@@ -111,7 +111,6 @@ export default function App() {
     [
       { key: "opendart", label: "OpenDART", status: overview?.integration_health?.opendart },
       { key: "telegram", label: "Telegram", status: overview?.integration_health?.telegram },
-      { key: "ollama", label: "Ollama", status: overview?.integration_health?.ollama },
     ] as Array<{ key: string; label: string; status: IntegrationStatus | undefined }>
   ).filter(
     (item): item is { key: string; label: string; status: IntegrationStatus } =>
@@ -215,7 +214,7 @@ export default function App() {
               { key: "live", label: "실시간 관제", icon: Terminal },
               { key: "control", label: "원격 제어 · 설정", icon: Settings2 },
               { key: "analytics", label: "전략 분석 · 백테스트", icon: BarChart3 },
-              { key: "reports", label: "AI 보고서 (Ollama)", icon: FileText },
+              { key: "reports", label: "AI 보고서", icon: FileText },
             ].map(({ key, label, icon: Icon }) => (
               <button
                 key={key}

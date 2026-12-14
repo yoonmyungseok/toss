@@ -303,7 +303,7 @@ async def test_overview_integration_health_and_strategy_funnel_stages(db_session
 
     overview = await get_dashboard_overview(mode="paper", db=db_session)
     assert "integration_health" in overview
-    assert set(overview["integration_health"].keys()) == {"opendart", "telegram", "ollama"}
+    assert set(overview["integration_health"].keys()) == {"opendart", "telegram"}
 
 
 @pytest.mark.asyncio

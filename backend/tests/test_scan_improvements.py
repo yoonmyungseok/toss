@@ -44,13 +44,10 @@ async def test_종목목록_성공만_캐시하고_호출자_변경을_격리한
 
 
 @pytest.mark.asyncio
-async def test_보고서_양쪽_실패원인과_로컬_제한시간을_유지한다():
+async def test_보고서_Gemini_실패원인을_유지한다():
     gemini = MagicMock()
-    ollama = MagicMock()
     gemini.generate_text.return_value = ProviderResult(provider="gemini", error_kind="deadline", error_code="DEADLINE")
-    ollama.generate_text.return_value = ProviderResult(provider="ollama", error_kind="timeout", error_code="TIMEOUT")
-    router = AIRouter(gemini=gemini, ollama=ollama)
+    router = AIRouter(gemini=gemini)
     content, _, error = await router.generate_report(None, "보고서")
     assert content is None
-    assert "gemini=deadline:DEADLINE" in error and "ollama=timeout:TIMEOUT" in error
-    assert ollama.generate_text.call_args.kwargs["timeout"] == 90.0
+    assert "gemini=deadline:DEADLINE" in error

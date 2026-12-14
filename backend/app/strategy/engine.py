@@ -1007,8 +1007,8 @@ class TradingEngine:
 
         return {"liquidated": results, "summary": summary}
 
-    async def generate_ollama_reports(self, db: AsyncSession, target_symbol: Optional[str] = None) -> List[Report]:
-        """Use local Ollama qwen3.5:9b off-path to write daily quant/review & stock reports."""
+    async def generate_ai_reports(self, db: AsyncSession, target_symbol: Optional[str] = None) -> List[Report]:
+        """일일 운용 복기와 종목 분석 보고서를 생성합니다."""
         cfg = await get_runtime_config(db)
         mode = "paper" if not settings.ALLOW_LIVE_TRADING else cfg.get("trading_mode", "paper")
         broker = self.get_broker(mode)

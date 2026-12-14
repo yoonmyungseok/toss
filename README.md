@@ -1,6 +1,6 @@
 # 토스증권 국내 주식 AI 자동매매 시스템
 
-국내 정규장(`09:00 ~ 15:30 KST`)을 대상으로 **Gemini + 로컬 Ollama(`qwen3.5:9b`)**를 조합한 스윙 및 뉴스/공시 기반 AI 자동매매 백엔드와 관제 대시보드입니다.
+국내 정규장(`09:00 ~ 15:30 KST`)을 대상으로 **Gemini**를 활용한 스윙 및 뉴스/공시 기반 AI 자동매매 백엔드와 관제 대시보드입니다.
 
 ---
 
@@ -10,12 +10,11 @@
 - **실주문 구조적 차단 및 실거래 전환 선행 조건**: `ALLOW_LIVE_TRADING=False` 기본값 하에 `PaperBroker`, `TossBroker.place_order`, `runtime_config` API/프리셋 경로에서 실주문 API 호출 및 `live` 모드 전환을 구조적으로 차단합니다. 실거래 전환을 위해서는 (1) 사용자 명시적 승인, (2) `ALLOW_LIVE_TRADING=true` 설정, (3) 토스증권 Open API 실계좌·키 및 호가/주문 스펙 검증, (4) 모의 운용·백테스트 검증 완료가 선행되어야 합니다.
 - **정량 스윙 + Gemini 설명 분리**: 종목 순위·매매·수량은 정량 탐색기(`screener.py`)와 리스크 엔진(`risk.py`)이 결정하며, Gemini는 선정 후보에 대한 초보자용 한국어 설명(선정 이유·위험 요인·뉴스/공시 출처·정보 부족 사항)만 담당합니다.
 - **탐색 범위와 호출 제한**: 토스 종목 목록은 성공한 결과만 최대 1시간 캐시하며 코스피·코스닥을 교차해 30분 구간마다 최대 12개씩 순환 평가합니다. 거래대금 순위가 아니고 전체 시장을 한 번에 확인하지 않습니다. 종목별 요청 간격을 두지만 호출 제한이 완전히 없어지는 것은 아닙니다. 캐시 중 종목 상태 변경은 목록에 즉시 반영되지 않으므로 별도 거래정지·기업행위 검증이 중요합니다.
-- **일일 보고서**: Gemini 실패 시 Ollama에 최대 90초를 허용합니다. 둘 다 실패하면 각 실패 사유를 시스템 로그에 기록하고 기본 양식으로 저장합니다.
+- **일일 보고서**: Gemini 실패 시 실패 사유를 시스템 로그에 기록하고 기본 양식으로 저장합니다.
 - **조사 및 설계 문서**: [docs/TOSS_API_SURVEY.md](docs/TOSS_API_SURVEY.md), [docs/DESIGN_AND_PLAN.md](docs/DESIGN_AND_PLAN.md)
 - **모의/실전 통합 파이프라인**: `PaperBroker`(모의투자)와 `TossBroker`(토스증권 Open API 실전투자)가 동일한 전략·AI·리스크 엔진을 공유합니다.
 - **2단계 AI 역할 분담 (`requests` 기반 하이브리드 클라이언트)**:
   - **Gemini**: 정량 스윙 전략이 선정한 후보의 초보자용 한국어 설명(`explain_candidate`), 시황 요약 및 보고서 생성 (종목 순위·주문·수량은 결정하지 않으며, 실패 시 `'미확인'` 기록 후 정량 규칙으로만 진행)
-  - **Ollama (`qwen3.5:9b`)**: 매매 크리티컬 패스에서 분리된 Read-Only Observer — 전역 추론 직렬화(`threading.Lock`), `/api/tags` 60s 헬스 캐시, `num_ctx` 제한, `<think>` 정제 적용 하에 백그라운드 요약 및 보고서 폴백 전담
 - **리스크 관리 (Safety Guard)**:
   - 일일 누적 손실 **`-5%`** 도달 시 당일 신규 매수 전면 중단 (DB 영속 Sticky Circuit Breaker)
   - 종목당 손절 **`-5%`** 고정 손절 / 트레일링 익절(**`+7%`** 활성화 → 고점 대비 **`-2.5%`** 하락 시 익절)
@@ -44,7 +43,7 @@ toss/
 │   │   ├── database.py          # SQLite WAL 비동기 DB 연결 및 레거시 스키마 마이그레이션
 │   │   ├── models/              # 주문, 포지션, 판단기록, 텔레메트리, 보고서 ORM
 │   │   ├── brokers/             # PaperBroker(모의, 멱등성·대기주문 재조정), TossBroker(실전/읽기전용)
-│   │   ├── ai/                  # requests 기반 Gemini(Fail-Closed)·Ollama 클라이언트, 텔레메트리, AIRouter
+│   │   ├── ai/                  # requests 기반 Gemini(Fail-Closed) 클라이언트, 텔레메트리, AIRouter
 │   │   ├── services/            # 런타임 설정/스키마 검증(runtime_config), 민감정보 마스킹(security)
 │   │   ├── strategy/            # 지표, 리스크 가드, 실행 코디네이터, 시장일정, 탐색기, 매매 엔진, 백테스트
 │   │   ├── collectors/          # 시세/뉴스 수집(market_data), OpenDART 공시 수집(opendart)
@@ -82,8 +81,7 @@ cp .env.example .env
 - `TOSS_API_KEY`, `TOSS_API_SECRET`, `TOSS_API_BASE_URL`, `TOSS_WS_URL`: 토스증권 Open API OAuth2 Client Credentials 키 및 엔드포인트
 - `GEMINI_API_KEY`, `GEMINI_MODEL`: Gemini AI API 키 및 모델명 (기본 `gemini-3.5-flash-lite`)
 - `DART_API_KEY`: OpenDART 공시 조회 API 키 (선택, 설정 시 종목별 최근 공시를 설명·기업행위 가드·리포트에 자동 반영)
-- `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `LOCAL_LLM_ENABLED`, `LOCAL_LLM_TIMEOUT_SEC`, `LOCAL_LLM_NUM_CTX`, `LOCAL_LLM_KEEP_ALIVE`: 로컬 Ollama 설정 (기본 `http://localhost:11434`, `qwen3.5:9b`, `num_ctx=8192`)
-- `ANALYSIS_24H_PREFER_LOCAL_LLM`, `AI_TELEMETRY_DIR`: 24h 리포트 우선순위 및 일일 AI 텔레메트리 JSON 저장 경로
+- `AI_TELEMETRY_DIR`: 일일 AI 텔레메트리 JSON 저장 경로
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`: 텔레그램 알림용 (선택)
 - `DATABASE_URL`, `HOST`, `PORT`, `DASHBOARD_AUTH_TOKEN`, `CORS_ORIGINS`: SQLite 경로, 서버 바인딩 호스트(기본 `127.0.0.1` 로컬 전용, 포트 `8000`) 및 원격 제어용 Bearer 인증 토큰 (`HOST=0.0.0.0` 설정 시 `DASHBOARD_AUTH_TOKEN`이 비어 있으면 기동 차단 — Fail-Closed, `/api/*` 및 `/ws/live` 보호)
 - `LOG_DIR`, `LOG_LEVEL`, `LOG_BACKUP_DAYS`, `LOG_TO_CONSOLE`, `SYSTEM_LOG_RETENTION_DAYS`: 일별 로테이션 파일 로그(`logs/trader.log`, 기본 30일 보관) 및 DB `SystemLog` 보관 주기(기본 90일) 설정
@@ -136,3 +134,5 @@ cd frontend && npm run build
 ## 5. 유지보수 및 확장 가이드
 - 본 프로젝트는 `AGENTS.md`와 `.agents/skills/*/SKILL.md`를 통해 에이전트 작업 규칙을 관리합니다.
 - 기능을 **추가 · 수정 · 삭제**할 때는 관련 코드뿐만 아니라 `AGENTS.md`, 해당 `SKILL.md`, 그리고 이 `README.md`를 함께 최신화해야 합니다.
+- **문서 감시**: `tools/doc_watch.py`는 `backend/app`, `frontend/src`, `scripts`, `tools`, 시작·종료 스크립트의 소스 변경을 마지막 검토 기준과 비교합니다. 문서도 함께 바뀌었는지 표시하지만, 코드가 바뀌면 문서를 수정했더라도 사람이 검토를 완료할 때까지 `검토 필요` 상태를 유지합니다. `README.md`, `AGENTS.md`, `docs/**/*.md`, `.agents/skills/**/*.md`를 기록합니다. 검토 후 `python3 tools/doc_watch.py --ack`로 기준을 갱신하고 `.doc-watch-status.json`에서 상태·파일 목록·알림 오류를 확인합니다. 기준 파일은 로컬 전용이며 `--ack`는 문서의 정확성을 자동 증명하지 않습니다.
+- macOS에서 기존 `local.toss.documentation-watch` LaunchAgent가 설치돼 있다면 로그인된 Mac에서 60초마다 감시하고 상태가 `검토 필요`로 바뀔 때 알림을 요청합니다. 알림 허용 여부 및 화면 표시는 macOS 설정에 좌우되며, Mac이 꺼져 있거나 로그아웃한 동안은 감시하지 않습니다. 실행 기록은 `.doc-watch.log`에서 확인합니다.
