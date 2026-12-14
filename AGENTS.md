@@ -12,6 +12,7 @@
   - **Gemini**: 정량 스윙 전략(`screener.py`, `risk.py`)이 확정한 후보에 대한 초보자용 한국어 설명(`explain_candidate`, 실패 시 `"미확인"` 기록 후 정량 규칙으로 진행 — 쿼터 95% 안전선·PT 자정 리셋·쿨다운 가드 적용) 및 보조 의사결정 메서드(`decide_trade`, 직접 호출 시 Fail-Closed `HOLD` 차단)
   - **Ollama (`qwen3.5:9b`)**: 매매 크리티컬 패스에서 완전 분리(Read-Only Observer) — 전역 `threading.Lock` 직렬화, `/api/tags` 60s TTL 캐시, `<think>` 제거, `num_ctx` 제한 적용 하에 백그라운드 요약 및 최종 보고서 폴백 전담
 - **실행 직렬화 및 시장 일정**: `backend/app/strategy/coordinator.py`의 `ExecutionCoordinator`(`asyncio.Lock`)가 APScheduler 잡(`main.py`)과 수동 제어 엔드포인트(`routes.py`)의 `run_scan_and_trade`, `monitor_positions`, `emergency_liquidate_all`을 직렬화합니다. `risk.py`와 `market_hours.py`는 `get_market_session_status`(마감 시각 `>= close_t` 즉시 마감, 토스 캘린더 개장·마감 시각 파싱 및 형식/의미 손상 시 Fail-Closed) 및 일일 1회 캐시된 `TossBroker.get_market_calendar`를 공유합니다.
+- **제한된 종목 탐색**: 성공한 토스 종목 목록을 최대 1시간 캐시하고 코스피·코스닥을 교차해 30분 구간별 최대 12종목을 순환 평가합니다. 거래대금 순위나 전체 시장 탐색으로 표현하지 않으며, 개별 거래정지·기업행위 검증은 유지합니다. 요청 간격과 캐시는 호출 제한 방지의 보장이 아닙니다.
 - **DB 스키마 마이그레이션 및 멱등성**: `backend/app/database.py`의 `init_db()`는 레거시 SQLite 스키마 컬럼(`circuit_breaker_triggered`, `idempotency_key` 등) 자동 마이그레이션과 `(mode, idempotency_key)` 부분 유니크 인덱스(`uq_order_mode_idem`)를 보장합니다.
 - **대기 매수와 시세 검증**: 당일 시작 자산이 없을 때 첫 대기 매수는 보류하고 다음 실행에서 손익을 재평가합니다. 미래 시각과 의미가 검증되지 않은 토스 시세 시각 필드(`unverified:toss:*`)는 체결에 사용하지 않으며, 네이버 금융 `localTradedAt`은 명시적 시간대가 포함된 ISO 8601 포맷으로 파싱될 때만 원본 시각으로 사용합니다.
 - **실행 환경**: Mac mini 로컬 상시 구동 (Python 3.9.6 `FastAPI` + `SQLite WAL` / `React + Vite` TypeScript)

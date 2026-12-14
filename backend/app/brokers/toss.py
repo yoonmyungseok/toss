@@ -103,6 +103,8 @@ class TossBroker(BrokerInterface):
         self._token_expires_at: float = 0.0
         self._account_seq: Optional[int] = None
         self._auth_lock = asyncio.Lock()
+        # 종목 목록은 짧게 재사용하되 실패한 응답은 캐시하지 않습니다.
+        self._stock_list_cache: Dict[Tuple[Any, ...], Tuple[float, List[Dict[str, Any]]]] = {}
 
     def _is_configured(self) -> bool:
         return bool(
@@ -424,6 +426,10 @@ class TossBroker(BrokerInterface):
         common_share: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """마켓(KOSPI/KOSDAQ/NYSE/NASDAQ/AMEX)별 거래 가능 종목 목록을 조회합니다."""
+        cache_key = (market, status, security_type, common_share)
+        cached = self._stock_list_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < 3600:
+            return [dict(row) for row in cached[1]]
         params: Dict[str, Any] = {"market": market, "status": status}
         if security_type:
             params["securityType"] = security_type
@@ -438,7 +444,10 @@ class TossBroker(BrokerInterface):
         )
         if not data or not isinstance(data.get("result"), list):
             return []
-        return data["result"]
+        rows = data["result"]
+        if rows and all(isinstance(row, dict) for row in rows):
+            self._stock_list_cache[cache_key] = (time.monotonic(), [dict(row) for row in rows])
+        return rows
 
     async def get_stock_info(self, db: AsyncSession, symbols: List[str]) -> List[Dict[str, Any]]:
         """종목 기본 정보(최대 200건, 거래정지 여부 포함)를 조회합니다."""

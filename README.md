@@ -9,6 +9,8 @@
 - **운용 범위 (국내 주식 모의 운용 전용)**: 현재 시스템은 **국내 주식(`KOSPI`·`KOSDAQ`, 초기 자금 `100,000원` 기준)** 모의 스윙 운용(`TRADING_MODE=paper`, `ALLOW_LIVE_TRADING=False`) 전용으로 구성되어 있으며, 한국 정규장(`09:00~15:30 KST`)·휴장일을 준수합니다. (미국 시장은 운용하지 않으며 스캔 대상은 `KR`로 고정됩니다.)
 - **실주문 구조적 차단 및 실거래 전환 선행 조건**: `ALLOW_LIVE_TRADING=False` 기본값 하에 `PaperBroker`, `TossBroker.place_order`, `runtime_config` API/프리셋 경로에서 실주문 API 호출 및 `live` 모드 전환을 구조적으로 차단합니다. 실거래 전환을 위해서는 (1) 사용자 명시적 승인, (2) `ALLOW_LIVE_TRADING=true` 설정, (3) 토스증권 Open API 실계좌·키 및 호가/주문 스펙 검증, (4) 모의 운용·백테스트 검증 완료가 선행되어야 합니다.
 - **정량 스윙 + Gemini 설명 분리**: 종목 순위·매매·수량은 정량 탐색기(`screener.py`)와 리스크 엔진(`risk.py`)이 결정하며, Gemini는 선정 후보에 대한 초보자용 한국어 설명(선정 이유·위험 요인·뉴스/공시 출처·정보 부족 사항)만 담당합니다.
+- **탐색 범위와 호출 제한**: 토스 종목 목록은 성공한 결과만 최대 1시간 캐시하며 코스피·코스닥을 교차해 30분 구간마다 최대 12개씩 순환 평가합니다. 거래대금 순위가 아니고 전체 시장을 한 번에 확인하지 않습니다. 종목별 요청 간격을 두지만 호출 제한이 완전히 없어지는 것은 아닙니다. 캐시 중 종목 상태 변경은 목록에 즉시 반영되지 않으므로 별도 거래정지·기업행위 검증이 중요합니다.
+- **일일 보고서**: Gemini 실패 시 Ollama에 최대 90초를 허용합니다. 둘 다 실패하면 각 실패 사유를 시스템 로그에 기록하고 기본 양식으로 저장합니다.
 - **조사 및 설계 문서**: [docs/TOSS_API_SURVEY.md](docs/TOSS_API_SURVEY.md), [docs/DESIGN_AND_PLAN.md](docs/DESIGN_AND_PLAN.md)
 - **모의/실전 통합 파이프라인**: `PaperBroker`(모의투자)와 `TossBroker`(토스증권 Open API 실전투자)가 동일한 전략·AI·리스크 엔진을 공유합니다.
 - **2단계 AI 역할 분담 (`requests` 기반 하이브리드 클라이언트)**:
@@ -102,7 +104,7 @@ chmod +x start.sh stop.sh restart.sh
 ./restart.sh
 ```
 - **대시보드 접속**: `http://localhost:8000` (먼저 **모의투자(Paper)** 모드에서 검증 권장)
-- **로그 확인**: `tail -f logs/trader.log`
+- **로그 확인**: `LOG_DIR` 설정 시 해당 디렉터리의 `trader.log`, 미설정 시 `logs/trader.log`를 확인합니다.
 - *(참고: `APScheduler` 중복 실행을 막기 위해 `start.sh`는 `--workers 1`을 유지합니다.)*
 
 ### 3.3 개발(Dev) 모드 실행 (코드 수정 시)

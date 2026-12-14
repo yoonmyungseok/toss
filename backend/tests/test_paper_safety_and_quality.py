@@ -232,7 +232,8 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
         await engine.paper_broker._ensure_ledger(db)
 
         open_kst = datetime(2026, 12, 14, 10, 0, tzinfo=KST)
-        engine.paper_broker.last_success_at = open_kst
+        # 장 시간은 고정하지만 연결 신선도는 실제 테스트 실행 시각에 맞춥니다.
+        engine.paper_broker.last_success_at = datetime.now(timezone.utc)
         # 전일(2026-12-11) 확정 일봉 종가는 약 20,000원, 장중 현재가는 25,000원으로 차이 설정
         candles = _make_sequential_candles(date(2026, 12, 11), days=80, base_price=4_200.0)
         universe_mock = {

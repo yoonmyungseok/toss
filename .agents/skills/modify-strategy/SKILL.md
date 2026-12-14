@@ -24,6 +24,7 @@ description: >-
 2. 새로운 설정 키를 추가한 경우 `DEFAULT_RUNTIME_CONFIG`, `RuntimeConfigUpdateSchema` 범위 검증, 프론트엔드 `ControlAndSettingsTab.tsx` 입력 필드를 함께 반영합니다.
 3. 모의 운용 전용 원칙(`ALLOW_LIVE_TRADING=False` 시 실거래 전환 차단), 일일 손실 `-5%` Sticky 서킷브레이커, 기업행위·거래정지 가드(`_inspect_corporate_action_guard`), 장 운영 시간(`09:00~15:30`) 가드, `ExecutionCoordinator` 직렬화 및 개별 종목 `stale_quote_seconds` 검증이 유지되는지 확인합니다.
 4. `backend/tests/test_core.py`, `test_safety_and_swing.py`, `test_coordinator_and_schedule.py`, `test_corporate_action_guard.py`, `test_ledger_and_circuit_breaker.py`, `test_paper_safety_and_quality.py`에 추가/수정된 전략·리스크 로직의 단위·통합 테스트를 추가하거나 갱신합니다.
+5. 제한된 종목 목록은 시장별 교차 순환하며 거래대금 순위나 전체 시장 검색으로 설명하지 않습니다. 목록 캐시와 별도로 거래정지·기업행위 검증을 유지합니다.
 
 ## 3. 검증 및 문서 동기화
 1. `cd backend && PYTHONPATH=. .venv/bin/pytest -v` 실행 및 전체 통과 확인

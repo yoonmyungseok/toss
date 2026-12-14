@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, time, timezone
@@ -556,6 +557,9 @@ class TradingEngine:
                         stock_info_map[info_sym] = self._is_toss_stock_suspended(row)
 
             for item in scan_items:
+                # 일봉과 유의사항 연속 호출이 순간적으로 몰리지 않도록 간격을 둡니다.
+                if self.toss_broker._is_configured():
+                    await asyncio.sleep(0.25)
                 sym = item["symbol"]
                 is_item_suspended = bool(item.get("trading_suspended", False)) or stock_info_map.get(sym, False)
                 if is_item_suspended and not item.get("trading_suspended", False):
@@ -1045,6 +1049,8 @@ class TradingEngine:
                 db, prompt, operation="daily_quant_report"
             )
             if not content:
+                # AI 실패를 운영자가 파일과 시스템 로그에서 모두 확인할 수 있게 남깁니다.
+                await log_system(db, "WARN", "daily_report", "일일 보고서 AI 생성 실패: 기본 양식으로 저장", err)
                 model_used = "fallback_template"
                 content = (
                     f"# {today_str} 일일 퀀트 운용 보고서 (요약)\n\n"

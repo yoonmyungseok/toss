@@ -270,7 +270,7 @@ class AIRouter:
         else:
             chain = ("gemini", "ollama")
 
-        last_err = ""
+        errors = []
         for idx, prov in enumerate(chain):
             is_fb = idx > 0
             if prov == "gemini":
@@ -279,14 +279,17 @@ class AIRouter:
                 )
             else:
                 res = await asyncio.to_thread(
-                    self.ollama.generate_text, prompt, system_prompt=system_prompt, task=operation
+                    self.ollama.generate_text, prompt, system_prompt=system_prompt, task=operation,
+                    # 일일 보고서는 백그라운드 작업이므로 로컬 모델의 초기 로딩 시간을 허용합니다.
+                    timeout=90.0 if operation == "daily_quant_report" else None,
                 )
             await self._log_result(db, res, operation, fallback_used=is_fb)
             if res.ok:
                 return str(res.value), res.model or prov, ""
-            last_err = f"{res.error_kind}:{res.error_code}"
+            # 모든 공급자의 실패 원인을 보존해 마지막 폴백 오류가 앞선 오류를 덮지 않게 합니다.
+            errors.append(f"{prov}={res.error_kind}:{res.error_code}")
 
-        return None, "", last_err
+        return None, "", "; ".join(errors)
 
     async def explain_candidate(
         self,

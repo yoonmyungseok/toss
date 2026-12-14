@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -192,14 +192,29 @@ async def scan_market_universe(
                     }
                 )
         if collected:
+            # 거래대금 순위가 없는 목록을 순위로 오인하지 않도록 시장별로 교차하고,
+            # 30분 구간마다 시작점을 이동해 매번 같은 종목만 평가하지 않습니다.
+            groups = {
+                mk: sorted((x for x in collected if x["scan_source"] == f"TOSS_{mk}"), key=lambda x: x["symbol"])
+                for mk in target_markets
+            }
+            ordered: List[Dict[str, Any]] = []
+            for idx in range(max(len(group) for group in groups.values())):
+                for mk in target_markets:
+                    if idx < len(groups[mk]):
+                        ordered.append(groups[mk][idx])
+            kst = datetime.now(timezone(timedelta(hours=9)))
+            slot = kst.date().toordinal() * 48 + kst.hour * 2 + kst.minute // 30
+            offset = (slot * 12) % len(ordered)
+            rotated = ordered[offset:] + ordered[:offset]
             return {
                 "market": m,
-                "items": collected[: max(top_volume + top_surge, 40)],
+                "items": rotated[:12],
                 "total_discovered": len(collected),
                 "scope_limited": True,
                 "limitation_reason": (
-                    f"토스증권 거래 가능 종목 전체({len(collected)}건) 중 호출 한도 보호를 위해 상위 탐색 대상을 선별합니다. "
-                    "상장폐지·과거 시점 종목은 포함되지 않습니다."
+                    f"토스증권 조회 종목 {len(collected)}건 중 시장별 교차 순서로 30분마다 최대 12건을 순환 평가합니다. "
+                    "거래대금 순위가 아니며 전체 시장을 한 번에 평가하지 않습니다."
                 ),
                 "data_source": "toss_open_api",
                 "fetched_at": now_iso,
