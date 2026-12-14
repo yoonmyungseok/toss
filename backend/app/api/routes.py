@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.gemini_telemetry import BUCKET_DAILY_LIMITS, model_bucket
 from app.brokers.paper import PENDING_ORDER_POLICY
 from app.collectors.opendart import get_opendart_health
 from app.config import settings
@@ -217,7 +218,7 @@ async def _build_telemetry_summary(db: AsyncSession) -> tuple[Dict[str, Any], Di
     toss_configured = _is_key_configured(settings.TOSS_API_KEY) and _is_key_configured(settings.TOSS_API_SECRET)
     provider_specs: Dict[str, Dict[str, Any]] = {
         "gemini": {
-            "daily_limit": 1000,
+            "daily_limit": 0,
             "daily_token_limit": 0,
             "primary_model": settings.GEMINI_MODEL,
             "configured": _is_key_configured(settings.GEMINI_API_KEY),
@@ -318,8 +319,10 @@ async def _build_telemetry_summary(db: AsyncSession) -> tuple[Dict[str, Any], Di
                 }
             )
         for m in p_models:
-            m["daily_limit"] = daily_limit
-            m["usage_pct"] = round((m["calls"] / daily_limit * 100.0), 1) if daily_limit > 0 else 0.0
+            # 모델별 한도는 호출 안전장치와 같은 기준을 사용합니다.
+            model_limit = BUCKET_DAILY_LIMITS[model_bucket(m["model"])] if p == "gemini" else daily_limit
+            m["daily_limit"] = model_limit
+            m["usage_pct"] = round((m["calls"] / model_limit * 100.0), 1) if model_limit > 0 else 0.0
 
         telemetry[p] = {
             "calls": all_calls,

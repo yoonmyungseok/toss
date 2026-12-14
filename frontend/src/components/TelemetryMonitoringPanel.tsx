@@ -144,7 +144,7 @@ const formatRecentEvent = (ev: TelemetryRecentEvent | null): string => {
 
 export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, referenceDate }) => {
   const toss = telemetry.toss || DEFAULT_PROVIDER("open-api", 0, 0);
-  const gemini = telemetry.gemini || DEFAULT_PROVIDER("gemini-2.5-flash", 1000, 0);
+  const gemini = telemetry.gemini || DEFAULT_PROVIDER("gemini-3.5-flash-lite", 0, 0);
   const refDate = referenceDate || new Date().toISOString().slice(0, 10);
 
   return (
@@ -157,7 +157,7 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
               <Zap className="h-4 w-4 text-amber-400" /> API 일일 사용량 &amp; 쿼터 모니터링
             </h3>
             <p className="mt-0.5 text-[11px] text-slate-400">
-              실제 응답 한도 기준 실시간 REST 및 AI API 누적 호출 현황
+              앱에 기록된 REST 및 AI API 호출 현황
             </p>
           </div>
           <span className="rounded-full border border-slate-700 bg-slate-950/80 px-2.5 py-0.5 text-[11px] text-slate-300">
@@ -165,8 +165,10 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
           </span>
         </div>
 
+        {/* 두 API 사용량 카드를 동일한 너비로 나란히 배치합니다. */}
+        <div className="grid grid-cols-2 gap-3">
         {/* Subcard 1: 토스증권 Open API */}
-        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs">
+        <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-slate-100">
               <span className="h-2.5 w-2.5 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.6)]" />
@@ -225,7 +227,7 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
         </div>
 
         {/* Subcard 2: Gemini AI */}
-        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs">
+        <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-slate-100">
               <span className="h-2.5 w-2.5 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.6)]" />
@@ -241,23 +243,18 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
               </span>
             ) : (
               <span className="rounded-md bg-purple-500/20 px-2 py-0.5 text-[11px] font-semibold text-purple-300">
-                {gemini.usage_pct}% 소진
+                호출 기록 표시
               </span>
             )}
           </div>
 
           <div className="mt-2.5 flex items-center justify-between text-[11px]">
-            <span className="text-slate-400">일일 유효 사용량 (구글 콘솔 RPD)</span>
+            <span className="text-slate-400">오늘 앱 호출 기록 합계 (한국 시간)</span>
             <span className="font-semibold text-slate-200">
-              {fmtNum(gemini.today_calls)} / {fmtNum(gemini.daily_limit)}회
+              {fmtNum(gemini.today_calls)}회
             </span>
           </div>
-          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className={`h-full rounded-full transition-all ${barColor(gemini.usage_pct, "bg-purple-400")}`}
-              style={{ width: `${Math.min(100, gemini.usage_pct)}%` }}
-            />
-          </div>
+          <p className="mt-1 text-[10px] text-slate-400">모델별 한도는 앱 설정 기준입니다. 호출 기록은 한국 시간 기준이며 구글 콘솔 사용량 및 태평양 시간 기준 초기화와 다를 수 있습니다.</p>
 
           {/* Per-model breakdown */}
           <div className="mt-2.5 space-y-1.5">
@@ -268,7 +265,7 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
                     <Zap className="h-3 w-3" /> {m.model}
                   </span>
                   <span className="text-slate-300">
-                    {fmtNum(m.calls)} / {fmtNum(m.daily_limit || 1000)}회 ({m.usage_pct}%)
+                    {fmtNum(m.calls)} / {m.daily_limit > 0 ? `${fmtNum(m.daily_limit)}회 (${m.usage_pct}%)` : "한도 미확인"}
                   </span>
                 </div>
                 <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
@@ -313,6 +310,7 @@ export const TelemetryMonitoringPanel: React.FC<Props> = ({ telemetry, reference
               <span className="truncate text-slate-200">{formatRecentEvent(gemini.recent_event)}</span>
             </div>
           </div>
+        </div>
         </div>
       </div>
 

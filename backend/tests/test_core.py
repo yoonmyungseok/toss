@@ -137,5 +137,16 @@ async def test_telemetry_summary_aggregation(monkeypatch):
         assert gemini["recent_event"]["operation"] == "decide_trade"
         assert gemini["models"][0]["model"] == "gemini-3.5-flash-lite"
         assert gemini["models"][0]["errors"] == 1
+        # 모델별 한도와 사용률이 공통 기본값이 아닌 설정 기준인지 확인합니다.
+        assert gemini["models"][0]["daily_limit"] == 500
+        assert gemini["models"][0]["usage_pct"] == 0.4
+        assert gemini["daily_limit"] == 0
+
+        # Flash 모델도 기본 모델로 표시될 때 별도의 20회 한도를 적용합니다.
+        from app.api.routes import settings
+        monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
+        updated, _ = await _build_telemetry_summary(db)
+        flash = next(m for m in updated["gemini"]["models"] if m["model"] == "gemini-3.8-flash")
+        assert flash["daily_limit"] == 20
 
     await engine.dispose()
