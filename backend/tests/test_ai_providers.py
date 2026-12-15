@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.ai.base import strip_thinking_and_fences, truncate_prompt
+from app.ai.base import strip_thinking_and_fences, truncate_prompt, ProviderResult
 from app.ai.gemini_provider import GeminiProvider
 from app.ai.gemini_telemetry import GeminiTelemetry
 from app.ai.router import AIRouter
@@ -88,6 +88,63 @@ def test_gemini_header_auth_thinking_400_retry_and_quota_guard(tmp_path):
     assert res2.model == "gemini-4-hydrogen"
     assert "thinkingConfig" in calls[1]["json"]["generationConfig"]
     assert "thinkingConfig" not in calls[2]["json"]["generationConfig"]
+
+
+@pytest.mark.asyncio
+async def test_deadline_preserves_last_model_failure_and_elapsed_time(tmp_path, monkeypatch, caplog):
+    """전체 시간 초과에도 마지막 실제 호출의 원인과 경과 시간을 보존합니다."""
+    from types import SimpleNamespace
+    provider = GeminiProvider("secret-key", telemetry=GeminiTelemetry(tmp_path / "g.json"))
+    monkeypatch.setattr(provider, "models_for", lambda purpose: ["model-a", "model-b"])
+    times = iter([100.0, 100.0, 140.0, 140.0])
+    monkeypatch.setattr("app.ai.gemini_provider.time", SimpleNamespace(monotonic=lambda: next(times)))
+    monkeypatch.setattr(provider, "_is_in_cooldown", lambda model: False)
+    monkeypatch.setattr(provider, "_call_single_model", lambda *args, **kwargs: ProviderResult(
+        provider="gemini", model="model-a", error_kind="timeout", error_code="TIMEOUT", latency_sec=20.0
+    ))
+    router = AIRouter(gemini=provider)
+    content, _, error = await router.generate_report(None, "비밀 요청 본문")
+    assert content is None
+    assert "deadline_exceeded:DEADLINE_EXCEEDED" in error
+    assert "model-a" in error and "timeout:TIMEOUT" in error
+    assert "latency_ms=20000.00" in caplog.text
+    assert "secret-key" not in caplog.text and "비밀 요청 본문" not in caplog.text
+
+
+def test_http_retry_logs_each_attempt_without_sensitive_data(tmp_path, caplog):
+    """thinking 설정 재시도의 각 HTTP 호출 시간과 상태를 기록합니다."""
+    import logging
+    session = MagicMock()
+    session.post.side_effect = [_make_resp(400, {"error": {"status": "INVALID_ARGUMENT"}}),
+                                _make_resp(200, {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})]
+    provider = GeminiProvider("secret-key", telemetry=GeminiTelemetry(tmp_path / "g.json"), session=session)
+    with caplog.at_level(logging.INFO, logger="toss_trader"):
+        result = provider._call_single_model("gemini-4-hydrogen", "비밀 본문", "", json_mode=False, timeout=1)
+    assert result.ok
+    assert "attempt=1" in caplog.text and "status=400" in caplog.text
+    assert "attempt=2" in caplog.text and "status=200" in caplog.text
+    assert "secret-key" not in caplog.text and "비밀 본문" not in caplog.text
+
+
+def test_briefing_prefers_successful_model_and_keeps_fallback(tmp_path, monkeypatch):
+    """보고서는 검증된 모델을 먼저 쓰고 실패 후 성공한 대체 모델을 기억합니다."""
+    provider = GeminiProvider("key", telemetry=GeminiTelemetry(tmp_path / "g.json"))
+    monkeypatch.setattr(provider, "_discover_available_models", lambda: None)
+    calls = []
+
+    def call(model, *args, **kwargs):
+        calls.append(model)
+        if model == "gemini-3.5-flash-lite":
+            return ProviderResult(provider="gemini", model=model, error_kind="timeout", error_code="TIMEOUT")
+        return ProviderResult(provider="gemini", model=model, value="보고서")
+
+    monkeypatch.setattr(provider, "_call_single_model", call)
+    assert provider.generate_text("보고서").ok
+    assert calls[:2] == ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
+    calls.clear()
+    assert provider.generate_text("보고서").ok
+    assert calls == ["gemini-4-hydrogen"]
+    assert provider.models_for("trading")[0] == "gemini-3.5-flash-lite"
 
 
 @pytest.mark.asyncio

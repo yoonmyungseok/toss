@@ -69,7 +69,7 @@ class AIRouter:
     ) -> None:
         if db is None:
             return
-        err_msg = "" if res.ok else f"{res.error_kind}:{res.error_code}".strip(":")
+        err_msg = "" if res.ok else self._error_detail(res)
         db.add(
             AITelemetry(
                 provider=res.provider or "unknown",
@@ -84,6 +84,14 @@ class AIRouter:
             )
         )
         await db.commit()
+
+    @staticmethod
+    def _error_detail(res: ProviderResult) -> str:
+        """최종 오류와 마지막 모델 호출 오류를 함께 표시합니다."""
+        detail = f"{res.error_kind}:{res.error_code}".strip(":")
+        if res.last_error_kind:
+            detail += f" (마지막 모델={res.model}, 오류={res.last_error_kind}:{res.last_error_code})"
+        return detail
 
     async def call_gemini(
         self,
@@ -234,7 +242,25 @@ class AIRouter:
         await self._log_result(db, res, operation)
         if res.ok:
             return str(res.value), res.model or "gemini", ""
-        return None, "", f"gemini={res.error_kind}:{res.error_code}"
+        return None, "", f"gemini={self._error_detail(res)}"
+
+    async def generate_structured_report(
+        self, db: Optional[AsyncSession], prompt: str, *, operation: str, fields: List[str]
+    ) -> Tuple[Optional[Dict[str, Any]], str, str]:
+        """고정된 보고서 항목에 들어갈 문자열만 JSON으로 받습니다."""
+        schema = {"type": "object", "required": fields,
+                  "properties": {key: {"type": "string"} for key in fields}}
+        res = await asyncio.to_thread(
+            self.gemini.generate_json, prompt, schema=schema, task="briefing"
+        )
+        if res.ok and not all(isinstance(res.value.get(key), str) and res.value[key].strip() for key in fields):
+            # 빈 필수 항목은 텔레메트리에도 실패로 기록합니다.
+            res = ProviderResult(provider=res.provider, model=res.model, latency_sec=res.latency_sec,
+                                 error_kind="schema_error", error_code="EMPTY_FIELD")
+        await self._log_result(db, res, operation)
+        if res.ok:
+            return res.value, res.model or "gemini", ""
+        return None, "", f"gemini={self._error_detail(res)}"
 
     async def explain_candidate(
         self,

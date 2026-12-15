@@ -34,10 +34,11 @@ MACRO_FALLBACK_MODELS: List[str] = [
 ]
 
 BRIEFING_FALLBACK_MODELS: List[str] = [
+    # 실제 보고서 생성에 성공한 모델을 기본 우선 모델로 사용합니다.
+    "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ]
 
@@ -83,6 +84,8 @@ class GeminiProvider:
         self._cooldown_until: Dict[str, float] = {}
         self._blacklisted_models: Set[str] = set()
         self._discovered_models: Optional[Set[str]] = None
+        # 같은 프로세스에서 최근에 정상 응답한 보고서용 모델을 기억합니다.
+        self._last_briefing_model = ""
 
     @property
     def is_configured(self) -> bool:
@@ -134,7 +137,13 @@ class GeminiProvider:
         if discovered:
             filtered = [m for m in base if m in discovered]
             if filtered:
-                return filtered
+                base = filtered
+        if purpose == "briefing":
+            with self._lock:
+                recent = self._last_briefing_model
+            if recent in base:
+                base.remove(recent)
+                base.insert(0, recent)
         return base
 
     def _is_in_cooldown(self, model: str) -> bool:
@@ -206,6 +215,7 @@ class GeminiProvider:
                 latency = time.perf_counter() - start
             except requests.Timeout:
                 latency = time.perf_counter() - start
+                py_logger.warning("Gemini HTTP 시도 model=%s attempt=%d latency_ms=%.2f error=timeout:TIMEOUT", model, attempt + 1, latency * 1000)
                 self._set_cooldown(model, 600.0)
                 self.telemetry.record_call(model, success=False)
                 return ProviderResult(
@@ -217,6 +227,7 @@ class GeminiProvider:
                 )
             except requests.RequestException:
                 latency = time.perf_counter() - start
+                py_logger.warning("Gemini HTTP 시도 model=%s attempt=%d latency_ms=%.2f error=network_error:REQUEST_ERROR", model, attempt + 1, latency * 1000)
                 self.telemetry.record_call(model, success=False)
                 return ProviderResult(
                     provider="gemini",
@@ -226,6 +237,8 @@ class GeminiProvider:
                     latency_sec=latency,
                 )
 
+            # 원문이나 요청 데이터를 기록하지 않고 상태와 안전한 오류 코드만 남깁니다.
+            py_logger.info("Gemini HTTP 시도 model=%s attempt=%d latency_ms=%.2f status=%d code=%s", model, attempt + 1, latency * 1000, resp.status_code, sanitize_error_code(resp.text, resp.status_code) if resp.status_code != 200 else "OK")
             if resp.status_code == 400 and include_thinking and attempt == 0:
                 include_thinking = False
                 py_logger.info("Gemini %s HTTP 400 with thinkingConfig; retrying once without thinkingConfig", model)
@@ -333,18 +346,23 @@ class GeminiProvider:
 
         req_timeout = float(timeout or self._default_timeout)
         budget = max(req_timeout * 3.5, 28.0) if purpose == "macro" else max(req_timeout * 2.0, 22.0)
-        deadline = time.monotonic() + budget
+        started = time.monotonic()
+        deadline = started + budget
 
         last_err = ProviderResult(provider="gemini", error_kind="quota_guard", error_code="NO_ELIGIBLE_MODEL")
+        last_call_error: Optional[ProviderResult] = None
         for model in self.models_for(purpose):
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
                 return ProviderResult(
                     provider="gemini",
-                    model=last_err.model,
+                    model=(last_call_error or last_err).model,
                     error_kind="deadline_exceeded",
                     error_code="DEADLINE_EXCEEDED",
-                    status_code=last_err.status_code,
+                    status_code=(last_call_error or last_err).status_code,
+                    latency_sec=time.monotonic() - started,
+                    last_error_kind=(last_call_error or last_err).error_kind,
+                    last_error_code=(last_call_error or last_err).error_code,
                 )
 
             if self._is_in_cooldown(model):
@@ -368,10 +386,15 @@ class GeminiProvider:
                 timeout=min(req_timeout, remaining),
             )
             if not res.ok:
+                py_logger.warning("Gemini 모델 실패 model=%s latency_ms=%.2f error=%s:%s status=%s", model, res.latency_sec * 1000, res.error_kind, res.error_code, res.status_code)
+                last_call_error = res
                 last_err = res
                 continue
 
             if not json_mode:
+                if purpose == "briefing":
+                    with self._lock:
+                        self._last_briefing_model = model
                 return res
 
             parsed = parse_json_from_text(str(res.value))
@@ -386,6 +409,8 @@ class GeminiProvider:
                     prompt_tokens=res.prompt_tokens,
                     completion_tokens=res.completion_tokens,
                 )
+                last_call_error = last_err
+                py_logger.warning("Gemini 모델 실패 model=%s latency_ms=%.2f error=parse_error:INVALID_JSON", model, res.latency_sec * 1000)
                 continue
 
             schema_err = validate_required_schema(parsed, schema)
@@ -400,8 +425,13 @@ class GeminiProvider:
                     prompt_tokens=res.prompt_tokens,
                     completion_tokens=res.completion_tokens,
                 )
+                last_call_error = last_err
+                py_logger.warning("Gemini 모델 실패 model=%s latency_ms=%.2f error=schema_error:%s", model, res.latency_sec * 1000, schema_err)
                 continue
 
+            if purpose == "briefing":
+                with self._lock:
+                    self._last_briefing_model = model
             return ProviderResult(
                 provider="gemini",
                 value=parsed,

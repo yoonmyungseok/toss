@@ -9,6 +9,25 @@ BOOT_LOG_FILE="$LOG_DIR/boot.log"
 
 mkdir -p "$LOG_DIR"
 
+# 설치된 launchd 서비스는 프로세스 중복 없이 사용자 세션에서 관리합니다.
+LAUNCHD_PLIST="$HOME/Library/LaunchAgents/local.toss.trader.plist"
+LAUNCHD_DOMAIN="gui/$(id -u)"
+if [[ -f "$LAUNCHD_PLIST" ]]; then
+  if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    echo "⚠️  서버가 이미 실행 중입니다. 재시작하려면 ./restart.sh 를 사용하세요."
+    exit 0
+  fi
+  if [[ "${1:-}" != "--no-build" ]]; then
+    (cd "$ROOT_DIR/frontend" && npm run build)
+  fi
+  if ! launchctl print "$LAUNCHD_DOMAIN/local.toss.trader" >/dev/null 2>&1; then
+    launchctl bootstrap "$LAUNCHD_DOMAIN" "$LAUNCHD_PLIST"
+  fi
+  launchctl kickstart "$LAUNCHD_DOMAIN/local.toss.trader"
+  echo "✅ launchd 서비스 기동을 요청했습니다."
+  exit 0
+fi
+
 if [[ -f "$PID_FILE" ]]; then
   OLD_PID="$(cat "$PID_FILE")"
   if kill -0 "$OLD_PID" 2>/dev/null; then

@@ -19,6 +19,9 @@ class ProviderResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     provider: str = ""
+    # 전체 제한 시간 초과 시 직전에 실패한 실제 모델 호출의 원인을 보존합니다.
+    last_error_kind: str = ""
+    last_error_code: str = ""
 
     @property
     def ok(self) -> bool:

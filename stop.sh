@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="$ROOT_DIR/.toss_trader.pid"
 
+# 자동 재시작과 수동 종료가 충돌하지 않도록 먼저 서비스를 내립니다.
+LAUNCHD_DOMAIN="gui/$(id -u)"
+if launchctl print "$LAUNCHD_DOMAIN/local.toss.trader" >/dev/null 2>&1; then
+  launchctl bootout "$LAUNCHD_DOMAIN/local.toss.trader"
+  rm -f "$PID_FILE"
+  echo "✅ launchd 서비스를 종료했습니다."
+  exit 0
+fi
+
 if [[ ! -f "$PID_FILE" ]]; then
   echo "ℹ️  실행 중인 PID 파일이 없습니다."
   exit 0

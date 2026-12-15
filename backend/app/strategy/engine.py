@@ -36,6 +36,7 @@ from app.models.trading import (
 )
 from app.notifications.telegram import get_telegram_health, send_telegram
 from app.services.runtime_config import get_runtime_config, log_system, update_runtime_config
+from app.services.report_format import render_daily_report, render_stock_report
 
 logger = logging.getLogger("toss_trader.engine")
 from app.strategy.backtest import run_split_backtest
@@ -1040,26 +1041,19 @@ class TradingEngine:
                 "market_regime": self.cached_regime or {},
             }
             prompt = (
-                f"다음 국내 주식 자동매매 계좌 데이터를 바탕으로 오늘({today_str})의 "
-                "일일 퀀트 운용 및 복기 보고서를 한국어 마크다운으로 작성해주세요. "
-                "1) 자산 및 손익 요약 2) 시장 레짐 평가 3) 매매 복기 및 개선점을 포함하세요.\n\n"
+                "다음 자료만 사용하여 한국어 JSON을 작성하세요. market_regime, trade_review, "
+                "improvements 키마다 제목이나 마크다운 없는 한 줄 문자열을 넣으세요. "
+                "자료가 없으면 미확인이라고 쓰고 사실을 추측하지 마세요.\n\n"
                 f"{summary_ctx}"
             )
-            content, model_used, err = await ai_router.generate_report(
-                db, prompt, operation="daily_quant_report"
+            analysis, model_used, err = await ai_router.generate_structured_report(
+                db, prompt, operation="daily_quant_report", fields=["market_regime", "trade_review", "improvements"]
             )
-            if not content:
+            if not analysis:
                 # AI 실패를 운영자가 파일과 시스템 로그에서 모두 확인할 수 있게 남깁니다.
                 await log_system(db, "WARN", "daily_report", "일일 보고서 AI 생성 실패: 기본 양식으로 저장", err)
                 model_used = "fallback_template"
-                content = (
-                    f"# {today_str} 일일 퀀트 운용 보고서 (요약)\n\n"
-                    f"- **모드**: {mode.upper()}\n"
-                    f"- **총 평가 자산**: {balance.get('total_equity_krw', 0):,.0f}원\n"
-                    f"- **금일 손익률**: {balance.get('daily_pnl_pct', 0)}%\n"
-                    f"- **보유 종목 수**: {len(positions)}개\n\n"
-                    f"> 참고: AI 리포트({err}) 응답 불가로 기본 템플릿으로 저장되었습니다."
-                )
+            content = render_daily_report(today_str, mode, balance, len(positions), analysis, err)
             rep = Report(
                 report_type="DAILY_QUANT",
                 title=f"{today_str} 일일 퀀트 운용 & 복기 보고서",
@@ -1080,21 +1074,17 @@ class TradingEngine:
             combined_news = disclosures + news
             stock_name = q.name if q else sym
             prompt = (
-                f"종목 {stock_name}({sym})에 대한 24시간 심층 분석 보고서를 한국어 마크다운으로 작성해주세요.\n"
+                "자료만 사용해 technical_analysis, news_disclosures, risks 키의 한국어 JSON을 작성하세요. "
+                "각 값은 제목과 마크다운 없는 한 줄 문자열로 작성하고, 정보가 없으면 미확인이라고 쓰세요. "
+                f"종목 {stock_name}({sym})\n"
                 f"현재가: {q.price if q else 0}, 기술적 지표: {ind}, 공시 및 최신 뉴스: {combined_news}"
             )
-            content, model_used, err = await ai_router.generate_report(
-                db, prompt, operation="stock_24h_report"
+            analysis, model_used, err = await ai_router.generate_structured_report(
+                db, prompt, operation="stock_24h_report", fields=["technical_analysis", "news_disclosures", "risks"]
             )
-            if not content:
+            if not analysis:
                 model_used = "fallback_template"
-                content = (
-                    f"# {stock_name} ({sym}) 분석 보고서\n\n"
-                    f"- **현재가**: {q.price if q else 0:,.0f}원\n"
-                    f"- **RSI(14)**: {ind.get('rsi14', '-')}\n"
-                    f"- **20일선 상회**: {ind.get('above_ma20', '-')}\n"
-                    f"- **주요 공시/뉴스**: {', '.join(combined_news) if combined_news else '없음'}\n"
-                )
+            content = render_stock_report(stock_name, sym, q.price if q else None, ind, analysis, err)
             rep = Report(
                 report_type="STOCK_24H",
                 symbol=sym,
