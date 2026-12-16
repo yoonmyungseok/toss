@@ -7,6 +7,23 @@ interface Props {
   activeMode: "paper" | "live";
 }
 
+const DARK_TOOLTIP_CONTENT_STYLE: React.CSSProperties = {
+  backgroundColor: "#0f172a",
+  borderColor: "#334155",
+  borderRadius: "0.5rem",
+  fontSize: 12,
+  color: "#e2e8f0",
+};
+
+const DARK_TOOLTIP_LABEL_STYLE: React.CSSProperties = {
+  color: "#cbd5e1",
+  marginBottom: 4,
+};
+
+const DARK_TOOLTIP_ITEM_STYLE: React.CSSProperties = {
+  color: "#f8fafc",
+};
+
 export const AnalyticsAndBacktestTab: React.FC<Props> = ({ activeMode }) => {
   const [analysisDays, setAnalysisDays] = useState<number>(14);
   const [funnelData, setFunnelData] = useState<FunnelResponse | null>(null);
@@ -79,8 +96,14 @@ export const AnalyticsAndBacktestTab: React.FC<Props> = ({ activeMode }) => {
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <XAxis dataKey="label" tick={{ fill: "#94a3b8", fontSize: 12 }} />
                 <YAxis tick={{ fill: "#94a3b8", fontSize: 12 }} />
-                <Tooltip contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }} />
-                <Bar dataKey="count" fill="#38bdf8" radius={[6, 6, 0, 0]} />
+                <Tooltip
+                  cursor={{ fill: "rgba(148, 163, 184, 0.12)" }}
+                  contentStyle={DARK_TOOLTIP_CONTENT_STYLE}
+                  labelStyle={DARK_TOOLTIP_LABEL_STYLE}
+                  itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                  formatter={(value) => [`${Number(value ?? 0).toLocaleString("ko-KR")}건`, "건수"]}
+                />
+                <Bar dataKey="count" name="건수" fill="#38bdf8" radius={[6, 6, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -279,8 +302,14 @@ export const AnalyticsAndBacktestTab: React.FC<Props> = ({ activeMode }) => {
                   <LineChart data={btResult.current.equity_curve}>
                     <XAxis dataKey="date" hide />
                     <YAxis domain={["auto", "auto"]} tick={{ fill: "#94a3b8", fontSize: 10 }} />
-                    <Tooltip />
-                    <Line type="monotone" dataKey="equity" stroke="#38bdf8" strokeWidth={2} dot={false} />
+                    <Tooltip
+                      cursor={{ stroke: "#475569", strokeWidth: 1, strokeDasharray: "3 3" }}
+                      contentStyle={DARK_TOOLTIP_CONTENT_STYLE}
+                      labelStyle={DARK_TOOLTIP_LABEL_STYLE}
+                      itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                      formatter={(value) => [`${Number(value ?? 0).toLocaleString("ko-KR")}원`, "평가 자산"]}
+                    />
+                    <Line type="monotone" dataKey="equity" name="평가 자산" stroke="#38bdf8" strokeWidth={2} dot={false} />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
@@ -293,8 +322,14 @@ export const AnalyticsAndBacktestTab: React.FC<Props> = ({ activeMode }) => {
                   <LineChart data={btResult.candidate.equity_curve}>
                     <XAxis dataKey="date" hide />
                     <YAxis domain={["auto", "auto"]} tick={{ fill: "#94a3b8", fontSize: 10 }} />
-                    <Tooltip />
-                    <Line type="monotone" dataKey="equity" stroke="#34d399" strokeWidth={2} dot={false} />
+                    <Tooltip
+                      cursor={{ stroke: "#475569", strokeWidth: 1, strokeDasharray: "3 3" }}
+                      contentStyle={DARK_TOOLTIP_CONTENT_STYLE}
+                      labelStyle={DARK_TOOLTIP_LABEL_STYLE}
+                      itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                      formatter={(value) => [`${Number(value ?? 0).toLocaleString("ko-KR")}원`, "평가 자산"]}
+                    />
+                    <Line type="monotone" dataKey="equity" name="평가 자산" stroke="#34d399" strokeWidth={2} dot={false} />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
