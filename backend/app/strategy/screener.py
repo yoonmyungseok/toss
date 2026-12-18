@@ -166,7 +166,7 @@ def evaluate_candidate(
         overheat_penalty += 15.0
         overheated = True
 
-    if overheated and trend_score < 35.0:
+    if overheated and (bool(cfg.get("block_overheated", True)) or trend_score < 35.0):
         exclude_reasons.append(f"단기 과열(RSI {rsi14:.1f}, 20일선 이격 {disp20:.1f}%)")
 
     # 추세 조건 미달 시 제외 (최소 20일선 위)
@@ -174,6 +174,10 @@ def evaluate_candidate(
         exclude_reasons.append("추세 미달(종가가 20일 이동평균선 아래)")
 
     total_score = round(max(0.0, trend_score + liquidity_score + volatility_score - overheat_penalty), 2)
+    min_alpha_score = float(cfg.get("min_alpha_score", 50.0))
+    if min_alpha_score > 0 and total_score < min_alpha_score:
+        exclude_reasons.append(f"정량 점수 미달({total_score:.2f}점 < {min_alpha_score:.1f}점)")
+
     selected = len(exclude_reasons) == 0
 
     return _build_result(

@@ -264,7 +264,8 @@ export const ReportsTab: React.FC = () => {
                   <span className="truncate">{r.title}</span>
                 </div>
                 <div className="mt-1 text-[11px] text-slate-400">
-                  {r.report_type} · {r.model_used} · {new Date(r.created_at).toLocaleString("ko-KR")}
+                  {/* 보고서 작성 시각은 접속 기기와 무관하게 한국 시간으로 표시합니다. */}
+                  {r.report_type} · {r.model_used} · {new Date(r.created_at).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}
                 </div>
               </button>
             ))
@@ -280,7 +281,7 @@ export const ReportsTab: React.FC = () => {
                   <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-slate-400">
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">{selected.report_type}</span>
                     <span>생성 모델: {selected.model_used}</span>
-                    <span>작성: {new Date(selected.created_at).toLocaleString("ko-KR")}</span>
+                    <span>작성: {new Date(selected.created_at).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}</span>
                     <span>용량: {(new Blob([selected.content_md || ""]).size / 1024).toFixed(1)} KB</span>
                   </div>
                 </div>

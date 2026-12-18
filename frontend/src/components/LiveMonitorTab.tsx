@@ -400,7 +400,8 @@ export const LiveMonitorTab: React.FC<Props> = ({ data }) => {
                         )}
                       </td>
                       <td className="py-2.5 text-right text-slate-400">
-                        {p.last_stop_check_at ? new Date(p.last_stop_check_at).toLocaleTimeString("ko-KR") : "-"}
+                        {/* 접속 기기의 시간대와 관계없이 한국 시간으로 표시합니다. */}
+                        {p.last_stop_check_at ? new Date(p.last_stop_check_at).toLocaleTimeString("ko-KR", { timeZone: "Asia/Seoul" }) : "-"}
                       </td>
                     </tr>
                   );})}

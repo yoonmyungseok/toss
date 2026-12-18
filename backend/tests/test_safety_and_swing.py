@@ -468,3 +468,158 @@ async def test_emergency_liquidate_cancels_buys_and_aggregates_statuses():
         assert any("대기 1건" in l.details and "실패 1건" in l.details for l in logs)
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_paper_quote_falls_back_to_naver_when_toss_timestamp_unverified(tmp_path):
+    from unittest.mock import MagicMock
+    from app.brokers.base import QuoteData
+    from app.brokers.paper import PaperBroker
+    from app.brokers.toss import TossBroker
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'test_quote_fallback.db'}"
+    engine = create_async_engine(db_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    toss = TossBroker()
+    paper = PaperBroker(toss_broker=toss)
+
+    unverified_toss_quote = QuoteData(
+        symbol="228790",
+        name="TIGER 화장품",
+        price=4015.0,
+        change_pct=1.2,
+        volume=100000,
+        trading_value=401_500_000.0,
+        high=4050.0,
+        low=3980.0,
+        open_price=3990.0,
+        source="toss_open_api",
+        fetched_at=datetime.now(timezone.utc),
+        quote_timestamp=datetime.now(timezone.utc),
+        is_realtime=True,
+        price_basis="realtime",
+        timestamp_source="unverified:toss:updatedAt",
+    )
+
+    naver_resp = MagicMock()
+    naver_resp.status_code = 200
+    naver_resp.json.return_value = {
+        "closePrice": "4,020",
+        "fluctuationsRatio": "1.35",
+        "stockName": "TIGER 화장품",
+        "localTradedAt": "2026-12-16T09:05:10+09:00",
+        "accumulatedTradingVolume": "120,000",
+        "accumulatedTradingValue": "482",
+    }
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = False
+    mock_client.get.return_value = naver_resp
+
+    async with session_factory() as db:
+        with (
+            patch.object(toss, "_is_configured", return_value=True),
+            patch.object(toss, "get_quote", new=AsyncMock(return_value=unverified_toss_quote)),
+            patch("app.brokers.paper.httpx.AsyncClient", return_value=mock_client),
+        ):
+            q = await paper.get_quote(db, "228790")
+            assert q is not None
+            assert q.source == "naver_finance"
+            assert q.timestamp_source == "naver:localTradedAt"
+            assert q.price == 4020.0
+
+        # 거래정지 시세는 폴백하지 않고 그대로 반환해야 함
+        suspended_toss_quote = QuoteData(
+            symbol="228790",
+            name="TIGER 화장품",
+            price=4015.0,
+            change_pct=0.0,
+            volume=0,
+            trading_value=0.0,
+            high=4015.0,
+            low=4015.0,
+            open_price=4015.0,
+            source="toss_open_api",
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=None,
+            is_realtime=True,
+            price_basis="realtime",
+            timestamp_source="unconfirmed",
+            trading_suspended=True,
+        )
+        with (
+            patch.object(toss, "_is_configured", return_value=True),
+            patch.object(toss, "get_quote", new=AsyncMock(return_value=suspended_toss_quote)),
+        ):
+            q_susp = await paper.get_quote(db, "228790")
+            assert q_susp is not None
+            assert q_susp.trading_suspended is True
+            assert q_susp.source == "toss_open_api"
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scan_recovers_from_idle_stale_last_success_via_probe(tmp_path):
+    from app.brokers.base import QuoteData
+    from app.strategy.engine import TradingEngine
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'test_stale_probe.db'}"
+    engine = create_async_engine(db_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    tr_engine = TradingEngine()
+    tr_engine.cached_regime = {"regime": "NEUTRAL", "detail": "test"}
+
+    async def fake_get_quote(db, symbol):
+        tr_engine.paper_broker.last_success_at = datetime.now(timezone.utc)
+        return QuoteData(
+            symbol=symbol,
+            name="삼성전자",
+            price=60000.0,
+            change_pct=0.5,
+            volume=1000000,
+            trading_value=60_000_000_000.0,
+            high=60500.0,
+            low=59500.0,
+            open_price=59800.0,
+            source="naver_finance",
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
+            is_realtime=True,
+            price_basis="realtime",
+            timestamp_source="naver:localTradedAt",
+        )
+
+    async with session_factory() as db:
+        await get_runtime_config(db)
+        tr_engine.paper_broker.last_success_at = datetime.now(timezone.utc) - timedelta(seconds=1800)
+
+        with (
+            patch.object(tr_engine.paper_broker, "get_quote", side_effect=fake_get_quote),
+            patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(
+                tr_engine.paper_broker,
+                "get_balance",
+                new=AsyncMock(return_value={"cash_krw": 1_000_000.0, "total_equity_krw": 1_000_000.0, "daily_pnl_pct": 0.0}),
+            ),
+            patch("app.strategy.engine.scan_market_universe", new=AsyncMock(return_value={
+                "items": [],
+                "total_discovered": 0,
+                "scope_limited": True,
+                "limitation_reason": "test",
+                "data_source": "test",
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            })),
+        ):
+            res = await tr_engine.run_scan_and_trade(db, force_ignore_hours=True)
+            assert res["executed"] is True
+            assert res["safety"]["new_buy_allowed"] is True
+
+    await engine.dispose()

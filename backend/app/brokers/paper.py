@@ -152,13 +152,25 @@ class PaperBroker(BrokerInterface):
 
     async def get_quote(self, db: AsyncSession, symbol: str) -> Optional[QuoteData]:
         # 토스 Open API가 설정된 경우 시세 조회만 읽기 전용으로 우선 사용
+        toss_fallback_quote: Optional[QuoteData] = None
         if self.toss._is_configured():
             q = await self.toss.get_quote(db, symbol)
             if q and q.price > 0:
-                self.last_success_at = datetime.now(timezone.utc)
-                self.last_source = "toss_open_api"
-                self.last_error = ""
-                return q
+                ts_source = str(getattr(q, "timestamp_source", "") or "")
+                is_suspended = getattr(q, "trading_suspended", False) is True
+                has_verified_ts = (
+                    q.quote_timestamp is not None
+                    and bool(ts_source)
+                    and ts_source != "unconfirmed"
+                    and not ts_source.startswith("unverified:")
+                )
+                if is_suspended or has_verified_ts:
+                    self.last_success_at = datetime.now(timezone.utc)
+                    self.last_source = "toss_open_api"
+                    self.last_error = ""
+                    return q
+                # 토스 시세의 원본 시각 필드가 미확인/미검증이면 네이버 금융(localTradedAt) 폴백을 시도합니다.
+                toss_fallback_quote = q
 
         # 국내 폴백: 네이버 금융 공개 API
         url = f"https://m.stock.naver.com/api/stock/{symbol}/basic"
@@ -167,7 +179,7 @@ class PaperBroker(BrokerInterface):
                 resp = await client.get(url)
             if resp.status_code != 200:
                 self.last_error = f"Naver quote HTTP {resp.status_code}"
-                return None
+                return toss_fallback_quote
             data = resp.json()
             price_str = str(data.get("closePrice", "0")).replace(",", "")
             price = float(price_str) if price_str else 0.0
@@ -216,7 +228,7 @@ class PaperBroker(BrokerInterface):
             )
         except Exception as exc:
             self.last_error = str(exc)
-            return None
+            return toss_fallback_quote
 
     async def get_daily_candles(self, db: AsyncSession, symbol: str, days: int = 60) -> List[Dict[str, Any]]:
         if self.toss._is_configured():

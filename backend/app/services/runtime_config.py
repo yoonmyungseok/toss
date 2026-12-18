@@ -57,6 +57,9 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
         "max_atr_pct": 8.0,
         "overheat_rsi": 72.0,
         "overheat_disparity_pct": 12.0,
+        "min_alpha_score": 50.0,
+        "block_overheated": True,
+        "max_intraday_gap_pct": 4.0,
         "excluded_symbols": [],
     },
     "ai": {

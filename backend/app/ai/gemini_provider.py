@@ -37,9 +37,9 @@ BRIEFING_FALLBACK_MODELS: List[str] = [
     # 실제 보고서 생성에 성공한 모델을 기본 우선 모델로 사용합니다.
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
 ]
 
 ALLOWED_GEMINI_MODELS: Set[str] = set(TRADING_MODELS) | set(MACRO_FALLBACK_MODELS) | set(BRIEFING_FALLBACK_MODELS) | {
@@ -345,7 +345,14 @@ class GeminiProvider:
             return ProviderResult(provider="gemini", error_kind="not_configured", error_code="GEMINI_API_KEY_MISSING")
 
         req_timeout = float(timeout or self._default_timeout)
-        budget = max(req_timeout * 3.5, 28.0) if purpose == "macro" else max(req_timeout * 2.0, 22.0)
+        if purpose == "macro":
+            budget = max(req_timeout * 3.5, 28.0)
+        elif purpose == "briefing":
+            if timeout is None:
+                req_timeout = min(req_timeout, 12.0)
+            budget = max(req_timeout * 3.2, 40.0)
+        else:
+            budget = max(req_timeout * 2.0, 22.0)
         started = time.monotonic()
         deadline = started + budget
 

@@ -105,6 +105,7 @@ class TossBroker(BrokerInterface):
         self._auth_lock = asyncio.Lock()
         # 종목 목록은 짧게 재사용하되 실패한 응답은 캐시하지 않습니다.
         self._stock_list_cache: Dict[Tuple[Any, ...], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._stock_info_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     def _is_configured(self) -> bool:
         return bool(
@@ -453,16 +454,36 @@ class TossBroker(BrokerInterface):
         """종목 기본 정보(최대 200건, 거래정지 여부 포함)를 조회합니다."""
         if not symbols:
             return []
-        data = await self._request(
-            db,
-            "GET",
-            "/api/v1/stocks",
-            operation="get_stock_info",
-            params={"symbols": ",".join(symbols[:200])},
-        )
-        if not data or not isinstance(data.get("result"), list):
-            return []
-        return data["result"]
+        now_mono = time.monotonic()
+        ttl_sec = 120.0
+        cached_map: Dict[str, Dict[str, Any]] = {}
+        missing: List[str] = []
+        for sym in symbols[:200]:
+            cached = self._stock_info_cache.get(sym)
+            if cached and (now_mono - cached[0]) <= ttl_sec:
+                cached_map[sym] = dict(cached[1])
+            else:
+                missing.append(sym)
+
+        if missing:
+            data = await self._request(
+                db,
+                "GET",
+                "/api/v1/stocks",
+                operation="get_stock_info",
+                params={"symbols": ",".join(missing)},
+            )
+            if data and isinstance(data.get("result"), list):
+                fetched_at = time.monotonic()
+                for row in data["result"]:
+                    if not isinstance(row, dict):
+                        continue
+                    sym_key = str(row.get("symbol") or row.get("stockCode") or row.get("code") or "").strip()
+                    if sym_key:
+                        self._stock_info_cache[sym_key] = (fetched_at, dict(row))
+                        cached_map[sym_key] = dict(row)
+
+        return [cached_map[s] for s in symbols[:200] if s in cached_map]
 
     async def get_stock_warnings(self, db: AsyncSession, symbol: str) -> List[Dict[str, Any]]:
         """종목 매수 유의사항(정리매매, 과열, 투자경고/위험, VI)을 조회합니다."""

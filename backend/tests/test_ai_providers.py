@@ -147,6 +147,40 @@ def test_briefing_prefers_successful_model_and_keeps_fallback(tmp_path, monkeypa
     assert provider.models_for("trading")[0] == "gemini-3.5-flash-lite"
 
 
+def test_briefing_fallback_reaches_third_model_after_two_timeouts(tmp_path, monkeypatch):
+    """보고서(briefing)는 앞선 2개 모델이 12초 타임아웃돼도 3순위 gemini-3.1-flash-lite까지 폴백합니다."""
+    from types import SimpleNamespace
+
+    provider = GeminiProvider("key", telemetry=GeminiTelemetry(tmp_path / "g.json"))
+    monkeypatch.setattr(provider, "_discover_available_models", lambda: None)
+    assert provider.models_for("briefing")[:3] == [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.1-flash-lite",
+    ]
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr("app.ai.gemini_provider.time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    calls = []
+
+    def call(model, *args, **kwargs):
+        calls.append((model, kwargs.get("timeout")))
+        if model in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
+            clock["now"] += float(kwargs.get("timeout", 12.0))
+            return ProviderResult(provider="gemini", model=model, error_kind="timeout", error_code="TIMEOUT")
+        clock["now"] += 1.5
+        return ProviderResult(provider="gemini", model=model, value="보고서")
+
+    monkeypatch.setattr(provider, "_call_single_model", call)
+    res = provider.generate_text("보고서")
+    assert res.ok
+    assert res.model == "gemini-3.1-flash-lite"
+    assert [m for m, _ in calls] == ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+    assert calls[0][1] == 12.0
+    assert calls[1][1] == 12.0
+    assert calls[2][1] == 12.0
+
+
 @pytest.mark.asyncio
 async def test_ai_router_fail_closed_decide_trade_and_fail_open_report(tmp_path):
     router = AIRouter(

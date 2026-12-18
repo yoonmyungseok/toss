@@ -420,6 +420,9 @@ class UniverseConfigSchema(BaseModel):
     max_atr_pct: Optional[float] = Field(default=None, ge=0.1, le=50.0)
     overheat_rsi: Optional[float] = Field(default=None, ge=50.0, le=100.0)
     overheat_disparity_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    min_alpha_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    block_overheated: Optional[bool] = None
+    max_intraday_gap_pct: Optional[float] = Field(default=None, ge=0.0, le=50.0)
     excluded_symbols: Optional[List[str]] = None
 
 
@@ -612,7 +615,8 @@ async def get_dashboard_overview(
                 "trailing_trigger_pct": cfg.get("risk", {}).get("trailing_trigger_pct", 7.0),
                 "trailing_drop_pct": p.trailing_drop_pct,
                 "peak_drawdown_pct": round(((p.current_price / p.peak_price - 1.0) * 100.0) if p.peak_price > 0 else 0.0, 2),
-                "last_stop_check_at": p.last_stop_check_at.isoformat() if p.last_stop_check_at else None,
+                # SQLite에서 시간대가 제거된 검사 시각도 UTC로 명시합니다.
+                "last_stop_check_at": _iso_utc(p.last_stop_check_at),
                 "entry_reason": p.entry_reason,
                 "exit_conditions": f"손절 {p.stop_loss_pct}% / 트레일링 +{cfg.get('risk', {}).get('trailing_trigger_pct', 7.0)}%(-{p.trailing_drop_pct}%) / 최대 {p.max_holding_days or 15}일 / 20일선 이탈",
             }
@@ -1009,7 +1013,8 @@ async def list_reports(
             "title": r.title,
             "content_md": r.content_md,
             "model_used": r.model_used,
-            "created_at": r.created_at.isoformat(),
+            # SQLite가 제거한 시간대 정보를 UTC로 복원합니다.
+            "created_at": _iso_utc(r.created_at),
         }
         for r in rows
     ]

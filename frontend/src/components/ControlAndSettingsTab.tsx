@@ -323,6 +323,53 @@ export const ControlAndSettingsTab: React.FC<Props> = ({ activeMode, newBuyEnabl
                   className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">최소 정량 점수 (0~100)</span>
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  max="100"
+                  value={config.universe?.min_alpha_score ?? 50}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      universe: { ...config.universe, min_alpha_score: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">장중 추격 급등 상한 (%, 0=비활성)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  max="50"
+                  value={config.universe?.max_intraday_gap_pct ?? 4}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      universe: { ...config.universe, max_intraday_gap_pct: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
+                />
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={config.universe?.block_overheated ?? true}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      universe: { ...config.universe, block_overheated: e.target.checked },
+                    })
+                  }
+                />
+                <span>단기 과열(RSI·이격도 초과) 종목 차단</span>
+              </label>
               <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-slate-200">
                 <input
                   type="checkbox"

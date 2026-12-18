@@ -86,6 +86,42 @@ class TradingEngine:
         self.cached_regime: Optional[Dict[str, Any]] = None
         self.cached_macro: Optional[Dict[str, Any]] = None
         self.last_universe_meta: Dict[str, Any] = {}
+        self._logged_corp_info_keys: set[tuple[str, str, str]] = set()
+
+    async def _log_corp_unverified_once(
+        self,
+        db: AsyncSession,
+        *,
+        mode: str,
+        symbol: str,
+        name: str,
+        c_info: Optional[Dict[str, Any]],
+        prefix: str = "기업행위 공시 미확인",
+    ) -> None:
+        """동일 날짜·종목·미확인 상태 조합의 corporate_action_guard INFO 로그를 일 1회로 중복 제거합니다."""
+        if not c_info:
+            return
+        c_stat = str(c_info.get("verification_status") or "")
+        if c_stat not in (
+            "UNCONFIGURED",
+            "FETCH_ERROR",
+            "UNMAPPED",
+            "TRUNCATED",
+            "UNSUPPORTED_MARKET",
+        ):
+            return
+        kst_day = datetime.now(KST).strftime("%Y-%m-%d")
+        info_log_key = (kst_day, symbol, c_stat)
+        if info_log_key in self._logged_corp_info_keys:
+            return
+        self._logged_corp_info_keys.add(info_log_key)
+        await log_system(
+            db,
+            "INFO",
+            "corporate_action_guard",
+            f"[{mode}] {prefix}({c_stat}): {name}({symbol})",
+            f"사유: {c_info.get('reason', '')} | 조치: {c_info.get('follow_up_action', '')}",
+        )
 
     def get_broker(self, mode: str) -> BrokerInterface:
         # [안전 가드] ALLOW_LIVE_TRADING=False일 때는 항상 PaperBroker만 반환합니다.
@@ -266,22 +302,15 @@ class TradingEngine:
                 )
                 continue
 
-            # 기업행위 미확인 상태(DART 미설정·조회실패·매핑누락·수집범위초과·해외종목) 시 파이프라인은 유지하되 사유·조치를 로그로 남깁니다.
-            c_info = pos_corp_status.get(pos.symbol)
-            if c_info and c_info.get("verification_status") in (
-                "UNCONFIGURED",
-                "FETCH_ERROR",
-                "UNMAPPED",
-                "TRUNCATED",
-                "UNSUPPORTED_MARKET",
-            ):
-                await log_system(
-                    db,
-                    "INFO",
-                    "corporate_action_guard",
-                    f"[{active_mode}] 기업행위 공시 미확인({c_info.get('verification_status')}): {pos.name}({pos.symbol})",
-                    f"사유: {c_info.get('reason', '')} | 조치: {c_info.get('follow_up_action', '')}",
-                )
+            # 기업행위 미확인 상태(DART 미설정·조회실패·매핑누락·수집범위초과·해외종목) 시 파이프라인은 유지하되 일 1회만 로그를 남깁니다.
+            await self._log_corp_unverified_once(
+                db,
+                mode=active_mode,
+                symbol=pos.symbol,
+                name=pos.name,
+                c_info=pos_corp_status.get(pos.symbol),
+                prefix="기업행위 공시 미확인",
+            )
 
             # 시세 유효성·실시간성·원본 시각·신선도 검증 실패 시 기존 DB 가격으로 오판하지 않도록 청산 점검 보류
             quote_ok, quote_err = validate_quote_freshness(
@@ -459,7 +488,18 @@ class TradingEngine:
             if last_ok.tzinfo is None:
                 last_ok = last_ok.replace(tzinfo=timezone.utc)
             if (datetime.now(timezone.utc) - last_ok).total_seconds() > stale_sec:
-                quote_stale = True
+                # 30분 주기 스캔에서 보유 종목이 없어 시세 조회가 15분 이상 비었을 수 있으므로
+                # 즉시 stale 잠금 전에 대표 종목 1회 시세 프로브로 실제 연결·신선도를 확인합니다.
+                if isinstance(broker, PaperBroker):
+                    try:
+                        await broker.get_quote(db, "005930")
+                    except Exception:
+                        pass
+                    last_ok = getattr(broker, "last_success_at", None)
+                    if last_ok is not None and last_ok.tzinfo is None:
+                        last_ok = last_ok.replace(tzinfo=timezone.utc)
+                if last_ok is None or (datetime.now(timezone.utc) - last_ok).total_seconds() > stale_sec:
+                    quote_stale = True
 
         kr_calendar = await get_cached_market_calendar(
             db,
@@ -660,17 +700,15 @@ class TradingEngine:
                     context=f"run_scan_and_trade:{sym}:CORPORATE_ACTION_HOLD",
                 )
 
-            if sym in corp_status_map:
-                c_info = corp_status_map[sym]
-                c_stat = str(c_info.get("verification_status") or "")
-                if c_stat in ("UNCONFIGURED", "FETCH_ERROR", "UNMAPPED", "TRUNCATED", "UNSUPPORTED_MARKET") and sym not in corp_hold_reasons:
-                    await log_system(
-                        db,
-                        "INFO",
-                        "corporate_action_guard",
-                        f"[{mode}] 후보 기업행위 공시 미확인({c_stat}): {cand['name']}({sym})",
-                        f"사유: {c_info.get('reason', '')} | 조치: {c_info.get('follow_up_action', '')}",
-                    )
+            if sym in corp_status_map and sym not in corp_hold_reasons:
+                await self._log_corp_unverified_once(
+                    db,
+                    mode=mode,
+                    symbol=sym,
+                    name=cand["name"],
+                    c_info=corp_status_map[sym],
+                    prefix="후보 기업행위 공시 미확인",
+                )
 
             if cand["selected"] and sym not in corp_hold_reasons and sym not in held_symbols and safety["new_buy_allowed"]:
                 if len(open_positions) + len(orders_placed) < int(risk_cfg.get("max_positions", 3)):
@@ -713,6 +751,25 @@ class TradingEngine:
                                 f"[{mode}] 시세 미확인/노후화로 신규 매수 보류: {cand['name']}({sym})",
                                 block_reason,
                             )
+
+                    if quote_fresh:
+                        max_gap_pct = float(u_cfg.get("max_intraday_gap_pct", 4.0))
+                        daily_ref_price = float(cand.get("price") or 0.0)
+                        if max_gap_pct > 0 and daily_ref_price > 0 and quote.price > 0:
+                            intraday_gap_pct = ((quote.price - daily_ref_price) / daily_ref_price) * 100.0
+                            if intraday_gap_pct > max_gap_pct:
+                                quote_fresh = False
+                                block_reason = (
+                                    f"장중 추격 급등 제한({intraday_gap_pct:.2f}% > {max_gap_pct:.1f}%, "
+                                    f"일봉종가 {daily_ref_price:,.0f}원 / 현재가 {quote.price:,.0f}원)"
+                                )
+                                await log_system(
+                                    db,
+                                    "INFO",
+                                    "risk_guard",
+                                    f"[{mode}] 장중 급등 상한 초과로 신규 매수 보류: {cand['name']}({sym})",
+                                    block_reason,
+                                )
 
                     if quote_fresh:
                         now_utc = datetime.now(timezone.utc)
@@ -1026,24 +1083,72 @@ class TradingEngine:
         today_str = datetime.now().strftime("%Y-%m-%d")
 
         if target_symbol is None:
+            now_kst = datetime.now(KST)
+            kst_day_start_utc = datetime.combine(now_kst.date(), time.min, tzinfo=KST).astimezone(timezone.utc).replace(tzinfo=None)
+            today_cands = (
+                await db.execute(
+                    select(CandidateDecision)
+                    .where(CandidateDecision.mode == mode, CandidateDecision.created_at >= kst_day_start_utc)
+                    .order_by(CandidateDecision.id.desc())
+                    .limit(300)
+                )
+            ).scalars().all()
+            skipped_selected = [
+                {
+                    "symbol": c.symbol,
+                    "name": c.name,
+                    "alpha_score": c.alpha_score,
+                    "block_reason": c.block_reason,
+                }
+                for c in today_cands
+                if c.selection_status == "SELECTED" and c.final_decision == "SKIP"
+            ][:5]
+            candidate_summary = {
+                "total_scanned": len(today_cands),
+                "selected_count": sum(1 for c in today_cands if c.selection_status == "SELECTED"),
+                "filled_count": sum(1 for c in today_cands if c.funnel_stage == "PAPER_FILLED"),
+                "excluded_count": sum(1 for c in today_cands if c.selection_status == "EXCLUDED"),
+                "corp_hold_count": sum(1 for c in today_cands if c.funnel_stage == "CORPORATE_ACTION_HOLD"),
+                "skipped_selected_top": skipped_selected,
+            }
+            pos_ctx = []
+            for p in positions:
+                pnl_pct = ((p.current_price - p.avg_price) / p.avg_price * 100.0) if p.avg_price > 0 else 0.0
+                pos_ctx.append(
+                    {
+                        "symbol": p.symbol,
+                        "name": p.name,
+                        "qty": p.quantity,
+                        "avg": p.avg_price,
+                        "cur": p.current_price,
+                        "unrealized_pnl_pct": round(pnl_pct, 2),
+                    }
+                )
             summary_ctx = {
                 "date": today_str,
                 "mode": mode,
                 "balance": balance,
-                "positions": [
-                    {"symbol": p.symbol, "name": p.name, "qty": p.quantity, "avg": p.avg_price, "cur": p.current_price}
-                    for p in positions
-                ],
+                "positions": pos_ctx,
                 "recent_orders": [
-                    {"symbol": o.symbol, "name": o.name, "side": o.side, "qty": o.quantity, "price": o.filled_price, "pnl": o.realized_pnl_krw, "reason": o.reason}
+                    {
+                        "symbol": o.symbol,
+                        "name": o.name,
+                        "side": o.side,
+                        "qty": o.quantity,
+                        "price": o.filled_price,
+                        "pnl": o.realized_pnl_krw,
+                        "reason": o.reason,
+                    }
                     for o in orders
                 ],
+                "candidate_summary": candidate_summary,
                 "market_regime": self.cached_regime or {},
             }
             prompt = (
                 "다음 자료만 사용하여 한국어 JSON을 작성하세요. market_regime, trade_review, "
                 "improvements 키마다 제목이나 마크다운 없는 한 줄 문자열을 넣으세요. "
-                "자료가 없으면 미확인이라고 쓰고 사실을 추측하지 마세요.\n\n"
+                "recent_orders, positions, candidate_summary가 있으면 반드시 구체적인 매매 복기와 개선점을 작성하고, "
+                "관련 자료가 전혀 없을 때만 미확인이라고 쓰세요. 사실을 추측하지 마세요.\n\n"
                 f"{summary_ctx}"
             )
             analysis, model_used, err = await ai_router.generate_structured_report(
@@ -1053,6 +1158,29 @@ class TradingEngine:
                 # AI 실패를 운영자가 파일과 시스템 로그에서 모두 확인할 수 있게 남깁니다.
                 await log_system(db, "WARN", "daily_report", "일일 보고서 AI 생성 실패: 기본 양식으로 저장", err)
                 model_used = "fallback_template"
+                analysis = {}
+
+            # AI가 정상 응답했더라도 거래/포지션 자료가 존재하는데 '미확인'으로 비워둔 경우 정량 요약으로 보완
+            has_activity = bool(orders or positions or today_cands)
+            if has_activity:
+                if not str(analysis.get("trade_review") or "").strip() or str(analysis.get("trade_review")).strip() == "미확인":
+                    pos_desc = ", ".join(f"{p['name']}({p['unrealized_pnl_pct']:+.2f}%)" for p in pos_ctx[:5]) or "없음"
+                    analysis["trade_review"] = (
+                        f"최근 체결 {len(orders)}건, 보유 {len(positions)}종목({pos_desc}), "
+                        f"금일 스캔 {candidate_summary['total_scanned']}건 중 {candidate_summary['selected_count']}건 선정."
+                    )
+                if not str(analysis.get("improvements") or "").strip() or str(analysis.get("improvements")).strip() == "미확인":
+                    if skipped_selected:
+                        top_skip = skipped_selected[0]
+                        analysis["improvements"] = (
+                            f"슬롯 제한 등으로 선정 후보 {len(skipped_selected)}건 미체결"
+                            f"(상위 {top_skip['name']} {top_skip['alpha_score']}점); 진입 기준 및 슬롯 배분 점검 필요."
+                        )
+                    else:
+                        analysis["improvements"] = (
+                            f"금일 제외 {candidate_summary['excluded_count']}건, "
+                            f"기업행위 보류 {candidate_summary['corp_hold_count']}건 기준을 유지하며 보유 손익 추적."
+                        )
             content = render_daily_report(today_str, mode, balance, len(positions), analysis, err)
             rep = Report(
                 report_type="DAILY_QUANT",

@@ -327,6 +327,9 @@ export interface RuntimeConfig {
     max_atr_pct: number;
     overheat_rsi: number;
     overheat_disparity_pct: number;
+    min_alpha_score?: number;
+    block_overheated?: boolean;
+    max_intraday_gap_pct?: number;
     excluded_symbols: string[];
   };
   ai: {

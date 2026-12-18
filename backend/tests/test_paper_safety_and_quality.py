@@ -13,7 +13,7 @@ from app.collectors import opendart
 from app.models.trading import AccountSnapshot, OrderJournal, Position, SystemLog
 from app.services.runtime_config import ensure_defaults, get_runtime_config, update_runtime_config
 from app.strategy.engine import TradingEngine
-from app.strategy.indicators import validate_and_normalize_daily_candles
+from app.strategy.indicators import _latest_expected_trading_date, validate_and_normalize_daily_candles
 from app.strategy.market_hours import KST, clear_market_calendar_cache
 from app.strategy.risk import validate_quote_freshness
 
@@ -223,6 +223,7 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
         await ensure_defaults(db)
         cfg = await get_runtime_config(db)
         cfg["universe"]["markets"] = ["KR"]
+        cfg["universe"]["max_intraday_gap_pct"] = 30.0
         cfg["costs"]["kr_slippage_bps"] = 10.0
         await update_runtime_config(db, cfg)
 
@@ -231,11 +232,15 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
         engine.cached_macro = {"summary": "test"}
         await engine.paper_broker._ensure_ledger(db)
 
-        open_kst = datetime(2026, 12, 14, 10, 0, tzinfo=KST)
+        now_kst = datetime.now(KST)
+        today_kst = now_kst.date()
+        open_kst = now_kst.replace(hour=10, minute=0, second=0, microsecond=0)
+        open_session = {"is_holiday": False, "is_regular_open": True, "daily_candle_confirmed": False, "status_text": "정규장 운영 중"}
+        prev_trading_day = _latest_expected_trading_date("KR", now_kst, open_session)
         # 장 시간은 고정하지만 연결 신선도는 실제 테스트 실행 시각에 맞춥니다.
         engine.paper_broker.last_success_at = datetime.now(timezone.utc)
-        # 전일(2026-12-11) 확정 일봉 종가는 약 20,000원, 장중 현재가는 25,000원으로 차이 설정
-        candles = _make_sequential_candles(date(2026, 12, 11), days=80, base_price=4_200.0)
+        # 직전 거래일 확정 일봉 종가는 약 20,000원, 장중 현재가는 25,000원으로 차이 설정
+        candles = _make_sequential_candles(prev_trading_day, days=80, base_price=4_200.0)
         universe_mock = {
             "total_discovered": 1,
             "scope_limited": False,
@@ -258,7 +263,6 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
             fetched_at=datetime.now(timezone.utc),
             quote_timestamp=datetime.now(timezone.utc),
         )
-        open_session = {"is_holiday": False, "is_regular_open": True, "daily_candle_confirmed": False, "status_text": "정규장 운영 중"}
         with (
             patch("app.strategy.engine.scan_market_universe", new=AsyncMock(return_value=universe_mock)),
             patch("app.strategy.engine.fetch_stock_news_with_meta", new=AsyncMock(return_value=[])),
@@ -299,7 +303,7 @@ async def test_intraday_price_separation_and_off_hours_exit_hold(async_session_f
                 trading_value=2_500_000_000.0, high=25_000.0, low=25_000.0, open_price=25_000.0,
                 source="mock", fetched_at=datetime.now(timezone.utc), quote_timestamp=datetime.now(timezone.utc),
             ))),
-            patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=_make_sequential_candles(date(2026, 12, 14), days=30))),
+            patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=_make_sequential_candles(today_kst, days=30))),
         ):
             monitor_actions = await engine.monitor_positions(db, mode="paper")
             emerg_res = await engine.emergency_liquidate_all(db, mode="paper")
@@ -756,6 +760,67 @@ async def test_corporate_action_unconfirmed_logs_reason_and_followup_without_blo
 
 
 @pytest.mark.asyncio
+async def test_monitor_positions_deduplicates_unmapped_corporate_action_info_log(async_session_factory):
+    """보유 종목 모니터링을 반복 실행해도 동일 날짜·종목·미확인 상태의 corporate_action_guard INFO 로그는 일 1회만 남는다."""
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        db.add(
+            Position(
+                mode="paper",
+                market="KR",
+                currency="KRW",
+                symbol="364980",
+                name="TIGER 2차전지TOP10",
+                quantity=10,
+                avg_price=9200.0,
+                current_price=9200.0,
+                peak_price=9200.0,
+            )
+        )
+        await db.commit()
+
+        now_utc = datetime.now(timezone.utc)
+        fresh_q = QuoteData(
+            symbol="364980",
+            name="TIGER 2차전지TOP10",
+            price=9200.0,
+            change_pct=0.0,
+            volume=1000,
+            trading_value=9_200_000.0,
+            high=9250.0,
+            low=9150.0,
+            open_price=9180.0,
+            is_realtime=True,
+            quote_timestamp=now_utc,
+            fetched_at=now_utc,
+            source="toss_open_api",
+        )
+        unmapped_res = {
+            "verification_status": "UNMAPPED",
+            "reason": "DART corp_code 매핑이 없는 종목(ETF 등)입니다.",
+            "follow_up_action": "운용사·거래소 공시를 확인하세요.",
+            "disclosures": [],
+        }
+
+        tr_engine = TradingEngine()
+        with (
+            patch.object(tr_engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(tr_engine.paper_broker, "get_quote", new=AsyncMock(return_value=fresh_q)),
+            patch.object(tr_engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=[])),
+            patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value=unmapped_res)),
+        ):
+            await tr_engine.monitor_positions(db, mode="paper")
+            await tr_engine.monitor_positions(db, mode="paper")
+            await tr_engine.monitor_positions(db, mode="paper")
+
+        logs = (
+            await db.execute(select(SystemLog).where(SystemLog.module == "corporate_action_guard"))
+        ).scalars().all()
+        assert len(logs) == 1
+        assert "UNMAPPED" in logs[0].message
+
+
+@pytest.mark.asyncio
 async def test_monitor_positions_prevents_duplicate_pending_sell_and_escapes_telegram_html(async_session_factory):
     """장외 시간/보류로 PENDING 매도가 남아 있으면 중복 매도 주문을 생성하지 않고, 텔레그램 HTML 특수문자를 이스케이프한다."""
     sent_messages: list[str] = []
@@ -893,3 +958,221 @@ async def test_toss_broker_tick_size_and_live_order_reconcile(async_session_fact
             assert bal["total_equity_krw"] == 210_200.0
             assert "daily_pnl_pct" in bal
             assert "circuit_breaker_triggered" in bal
+
+
+def test_screener_blocks_overheated_and_low_score():
+    """과열 종목 무조건 차단(block_overheated) 및 최소 정량 점수(min_alpha_score) 하한선을 검증한다."""
+    from app.strategy.screener import evaluate_candidate
+
+    # 급등 추세(trend=40)지만 RSI·이격도 과열 상태인 일봉 생성
+    base_date = date(2026, 12, 16)
+    overheated_candles = _make_sequential_candles(base_date, days=80, base_price=10_000.0)
+    for i in range(5):
+        idx = len(overheated_candles) - 5 + i
+        overheated_candles[idx]["close"] = overheated_candles[idx]["close"] * (1.0 + 0.04 * (i + 1))
+        overheated_candles[idx]["high"] = overheated_candles[idx]["close"] * 1.01
+        overheated_candles[idx]["volume"] = 600_000
+
+    res = evaluate_candidate(
+        {"symbol": "389260", "name": "대명에너지", "market": "KR", "security_type": "STOCK"},
+        overheated_candles,
+        config={
+            "min_history_days": 60,
+            "min_trading_value_krw": 1_000_000_000,
+            "max_atr_pct": 15.0,
+            "overheat_rsi": 72.0,
+            "overheat_disparity_pct": 12.0,
+            "block_overheated": True,
+            "min_alpha_score": 50.0,
+        },
+        now=datetime(2026, 12, 17, 0, 5, tzinfo=timezone.utc),
+        enforce_recency=False,
+    )
+    assert res["selected"] is False
+    assert "단기 과열" in res["selection_reason"]
+
+    # 과열은 아니지만 유동성 점수가 낮아 최소 점수 기준(90점)에 미달하는 경우
+    low_score_candles = _make_sequential_candles(base_date, days=80, base_price=10_000.0)
+    for c in low_score_candles:
+        c["volume"] = 1_500
+    res_low = evaluate_candidate(
+        {"symbol": "000001", "name": "저득점테스트", "market": "KR", "security_type": "STOCK"},
+        low_score_candles,
+        config={
+            "min_history_days": 60,
+            "min_trading_value_krw": 35_000_000,
+            "max_atr_pct": 15.0,
+            "block_overheated": True,
+            "min_alpha_score": 90.0,
+        },
+        now=datetime(2026, 12, 17, 0, 5, tzinfo=timezone.utc),
+        enforce_recency=False,
+    )
+    assert res_low["selected"] is False
+    assert "정량 점수 미달" in res_low["selection_reason"]
+
+
+@pytest.mark.asyncio
+async def test_intraday_gap_up_guard_blocks_chase(async_session_factory):
+    """확정 일봉 종가 대비 장중 시세가 급등 상한(max_intraday_gap_pct)을 넘으면 매수를 보류한다."""
+    from app.models.trading import CandidateDecision
+
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        cfg = await get_runtime_config(db)
+        cfg["universe"]["markets"] = ["KR"]
+        cfg["universe"]["min_alpha_score"] = 30.0
+        cfg["universe"]["block_overheated"] = False
+        cfg["universe"]["max_intraday_gap_pct"] = 4.0
+        await update_runtime_config(db, cfg)
+
+        engine = TradingEngine()
+        engine.cached_regime = {"regime": "NEUTRAL"}
+        engine.cached_macro = {"summary": "test"}
+        await engine.paper_broker._ensure_ledger(db)
+        engine.paper_broker.last_success_at = datetime.now(timezone.utc)
+
+        now_utc = datetime.now(timezone.utc)
+        open_kst = now_utc.astimezone(KST).replace(hour=10, minute=0, second=0, microsecond=0)
+        candles = _make_sequential_candles(open_kst.date() - timedelta(days=1), days=80, base_price=4_200.0)
+        daily_close = float(candles[-1]["close"])
+        gap_quote = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=round(daily_close * 1.08, 0),
+            change_pct=8.0,
+            volume=100_000,
+            trading_value=2_500_000_000.0,
+            high=round(daily_close * 1.09, 0),
+            low=daily_close,
+            open_price=round(daily_close * 1.06, 0),
+            source="mock",
+            fetched_at=now_utc,
+            quote_timestamp=now_utc,
+        )
+        universe_mock = {
+            "total_discovered": 1,
+            "scope_limited": False,
+            "limitation_reason": "",
+            "data_source": "mock",
+            "fetched_at": open_kst.isoformat(),
+            "items": [{"symbol": "005930", "name": "삼성전자", "market": "KR", "security_type": "STOCK", "price": daily_close}],
+        }
+        open_session = {"is_holiday": False, "is_regular_open": True, "daily_candle_confirmed": False, "status_text": "정규장 운영 중"}
+        with (
+            patch("app.strategy.engine.scan_market_universe", new=AsyncMock(return_value=universe_mock)),
+            patch("app.strategy.engine.fetch_stock_news_with_meta", new=AsyncMock(return_value=[])),
+            patch("app.strategy.engine.inspect_recent_disclosures", new=AsyncMock(return_value={"verification_status": "VERIFIED_NONE", "disclosures": []})),
+            patch("app.strategy.engine.ai_router.explain_candidate", new=AsyncMock(return_value={"status": "미확인", "model": "gemini-test"})),
+            patch("app.strategy.engine.get_market_session_status", return_value=open_session),
+            patch("app.strategy.risk.get_market_session_status", return_value=open_session),
+            patch("app.strategy.risk.get_kst_now", return_value=open_kst),
+            patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=candles)),
+            patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=gap_quote)),
+            patch.object(engine.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
+            patch.object(engine.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+        ):
+            res = await engine.run_scan_and_trade(db)
+
+        assert res["executed"] is True
+        assert len(res["orders_placed"]) == 0
+        cand_row = (
+            await db.execute(select(CandidateDecision).where(CandidateDecision.symbol == "005930").order_by(CandidateDecision.id.desc()).limit(1))
+        ).scalar_one()
+        assert cand_row.final_decision == "SKIP"
+        assert "장중 추격 급등 제한" in cand_row.block_reason
+
+
+@pytest.mark.asyncio
+async def test_daily_quant_report_fills_review_when_ai_returns_unconfirmed(async_session_factory):
+    """거래·보유 내역이 있는데 AI가 '미확인'을 반환해도 일일 보고서 매매 복기·개선점이 정량 요약으로 채워진다."""
+    from app.models.trading import CandidateDecision
+
+    async with async_session_factory() as db:
+        await ensure_defaults(db)
+        engine = TradingEngine()
+        engine.cached_regime = {"regime": "NEUTRAL_SWING"}
+        await engine.paper_broker._ensure_ledger(db)
+
+        db.add(
+            OrderJournal(
+                mode="paper",
+                order_id="PAPER-REP-1",
+                symbol="403870",
+                name="HPSP",
+                side="BUY",
+                order_type="NEXT_OPEN_SIM",
+                quantity=7,
+                price=42_793.0,
+                filled_quantity=7,
+                filled_price=42_793.0,
+                status="FILLED",
+                reason="정량 스윙 점수 65.35점",
+            )
+        )
+        db.add(
+            Position(
+                mode="paper",
+                symbol="403870",
+                name="HPSP",
+                quantity=7,
+                avg_price=42_793.0,
+                current_price=43_600.0,
+                peak_price=43_650.0,
+            )
+        )
+        db.add(
+            CandidateDecision(
+                mode="paper",
+                symbol="373220",
+                name="LG에너지솔루션",
+                scan_source="toss_scan",
+                alpha_score=74.2,
+                final_decision="SKIP",
+                selection_status="SELECTED",
+                funnel_stage="QUANT_SELECTED",
+                block_reason="",
+            )
+        )
+        await db.commit()
+
+        with (
+            patch(
+                "app.strategy.engine.ai_router.generate_structured_report",
+                new=AsyncMock(return_value=({"market_regime": "NEUTRAL_SWING", "trade_review": "미확인", "improvements": "미확인"}, "gemini-3.5-flash-lite", "")),
+            ),
+            patch.object(engine.paper_broker, "get_balance", new=AsyncMock(return_value={"total_equity_krw": 1_012_804.0, "daily_pnl_pct": 1.28})),
+            patch.object(engine.paper_broker, "get_quote", new=AsyncMock(return_value=QuoteData(symbol="403870", name="HPSP", price=43_600.0, change_pct=1.8, volume=1000, trading_value=1e9, high=43_650.0, low=42_000.0, open_price=42_100.0, source="mock", fetched_at=datetime.now(timezone.utc)))),
+            patch.object(engine.paper_broker, "get_daily_candles", new=AsyncMock(return_value=_make_sequential_candles(date.today(), days=30))),
+            patch("app.strategy.engine.fetch_stock_news", new=AsyncMock(return_value=[])),
+            patch("app.strategy.engine.fetch_recent_disclosures", new=AsyncMock(return_value=[])),
+        ):
+            reports = await engine.generate_ai_reports(db)
+
+        daily_rep = next(r for r in reports if r.report_type == "DAILY_QUANT")
+        assert "## 3. 매매 복기\n미확인" not in daily_rep.content_md
+        assert "## 4. 개선점 및 확인 필요 사항\n미확인" not in daily_rep.content_md
+        assert "HPSP" in daily_rep.content_md
+        assert "LG에너지솔루션" in daily_rep.content_md
+
+
+@pytest.mark.asyncio
+async def test_toss_stock_info_ttl_cache(async_session_factory):
+    """TossBroker.get_stock_info는 120초 TTL 내 반복 조회 시 API를 재호출하지 않는다."""
+    from app.brokers.toss import TossBroker
+
+    broker = TossBroker()
+    calls = 0
+
+    async def fake_request(db, method, path, operation, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {"result": [{"symbol": "005930", "krxTradingSuspended": False}]}
+
+    async with async_session_factory() as db:
+        with patch.object(broker, "_request", side_effect=fake_request):
+            r1 = await broker.get_stock_info(db, ["005930"])
+            r2 = await broker.get_stock_info(db, ["005930"])
+            assert calls == 1
+            assert len(r1) == 1 and r1[0]["symbol"] == "005930"
+            assert len(r2) == 1 and r2[0]["symbol"] == "005930"

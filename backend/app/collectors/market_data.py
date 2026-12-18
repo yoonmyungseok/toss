@@ -145,6 +145,44 @@ async def fetch_macro_briefing() -> Dict[str, Any]:
     }
 
 
+def _select_universe_slot_items(
+    ordered: List[Dict[str, Any]],
+    seed_rows: List[Dict[str, Any]],
+    *,
+    slot: int,
+    limit: int = 12,
+) -> tuple[List[Dict[str, Any]], int]:
+    """토스 교차 정렬 목록에 공개 유동성 씨드(토스 활성 종목 매칭분)를 결합해 슬롯별 최대 limit건을 선택합니다."""
+    if not ordered:
+        return [], 0
+    by_symbol = {item["symbol"]: item for item in ordered}
+    matched_seeds: List[Dict[str, Any]] = []
+    seen_seed: set[str] = set()
+    for row in seed_rows:
+        sym = str(row.get("symbol") or "").strip()
+        if sym in by_symbol and sym not in seen_seed:
+            seen_seed.add(sym)
+            matched_seeds.append(by_symbol[sym])
+
+    seed_quota = min(len(matched_seeds), limit // 2) if matched_seeds else 0
+    picked_seeds: List[Dict[str, Any]] = []
+    if seed_quota > 0:
+        seed_offset = (slot * seed_quota) % len(matched_seeds)
+        rotated_seeds = matched_seeds[seed_offset:] + matched_seeds[:seed_offset]
+        picked_seeds = rotated_seeds[:seed_quota]
+
+    picked_seed_syms = {item["symbol"] for item in picked_seeds}
+    rest_pool = [item for item in ordered if item["symbol"] not in picked_seed_syms]
+    rest_quota = min(len(rest_pool), limit - len(picked_seeds))
+    picked_rest: List[Dict[str, Any]] = []
+    if rest_quota > 0:
+        rest_offset = (slot * rest_quota) % len(rest_pool)
+        rotated_rest = rest_pool[rest_offset:] + rest_pool[:rest_offset]
+        picked_rest = rotated_rest[:rest_quota]
+
+    return picked_seeds + picked_rest, len(picked_seeds)
+
+
 async def scan_market_universe(
     market: str = "KR",
     *,
@@ -205,16 +243,17 @@ async def scan_market_universe(
                         ordered.append(groups[mk][idx])
             kst = datetime.now(timezone(timedelta(hours=9)))
             slot = kst.date().toordinal() * 48 + kst.hour * 2 + kst.minute // 30
-            offset = (slot * 12) % len(ordered)
-            rotated = ordered[offset:] + ordered[:offset]
+            seed_rows = await scan_top_stocks(top_volume=top_volume, top_surge=top_surge)
+            selected_items, seed_count = _select_universe_slot_items(ordered, seed_rows, slot=slot, limit=12)
             return {
                 "market": m,
-                "items": rotated[:12],
+                "items": selected_items,
                 "total_discovered": len(collected),
                 "scope_limited": True,
                 "limitation_reason": (
-                    f"토스증권 조회 종목 {len(collected)}건 중 시장별 교차 순서로 30분마다 최대 12건을 순환 평가합니다. "
-                    "거래대금 순위가 아니며 전체 시장을 한 번에 평가하지 않습니다."
+                    f"토스증권 조회 종목 {len(collected)}건 중 공개 유동성 씨드 {seed_count}건과 "
+                    f"시장별 교차 순환 {len(selected_items) - seed_count}건을 결합해 30분마다 최대 12건을 평가합니다. "
+                    "토스 제공 거래대금 순위가 아니며 전체 시장을 한 번에 평가하지 않습니다."
                 ),
                 "data_source": "toss_open_api",
                 "fetched_at": now_iso,
