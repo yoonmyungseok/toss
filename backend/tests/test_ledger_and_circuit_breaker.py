@@ -65,8 +65,25 @@ async def test_sticky_circuit_breaker_after_prev_day_profit_and_restart(async_se
         assert snap_today.daily_pnl_pct <= -5.4
 
         engine1 = TradingEngine()
+        loss_quote = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=new_price,
+            change_pct=-5.5,
+            volume=100_000,
+            trading_value=new_price * 100_000,
+            high=6_000.0,
+            low=new_price,
+            open_price=6_000.0,
+            source="mock",
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
+        )
         with (
             patch.object(engine1.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(engine1.paper_broker, "get_quote", new=AsyncMock(return_value=loss_quote)),
+            patch.object(engine1.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
+            patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
         ):
             res1 = await engine1.run_scan_and_trade(db, force_ignore_hours=True)
             assert res1["executed"] is False
@@ -90,12 +107,30 @@ async def test_sticky_circuit_breaker_after_prev_day_profit_and_restart(async_se
 
         # 당일 -1.0% 수준으로 회복해도 Sticky 잠금 유지로 신규 매수 차단
         recovered_equity = snap_restarted.daily_start_equity_krw * 0.99
-        pos2.current_price = (recovered_equity - snap_restarted.cash_krw) / 10.0
+        recovered_price = (recovered_equity - snap_restarted.cash_krw) / 10.0
+        pos2.current_price = recovered_price
         await db_restarted.commit()
 
         engine2 = TradingEngine()
+        recovered_quote = QuoteData(
+            symbol="005930",
+            name="삼성전자",
+            price=recovered_price,
+            change_pct=-1.0,
+            volume=100_000,
+            trading_value=recovered_price * 100_000,
+            high=6_000.0,
+            low=recovered_price,
+            open_price=6_000.0,
+            source="mock",
+            fetched_at=datetime.now(timezone.utc),
+            quote_timestamp=datetime.now(timezone.utc),
+        )
         with (
             patch.object(engine2.paper_broker, "reconcile_pending_orders", new=AsyncMock(return_value=0)),
+            patch.object(engine2.paper_broker, "get_quote", new=AsyncMock(return_value=recovered_quote)),
+            patch.object(engine2.paper_broker, "get_health", new=AsyncMock(return_value={"connected": True})),
+            patch("app.strategy.engine.get_cached_market_calendar", new=AsyncMock(return_value=None)),
         ):
             res2 = await engine2.run_scan_and_trade(db_restarted, force_ignore_hours=True)
             assert res2["executed"] is False

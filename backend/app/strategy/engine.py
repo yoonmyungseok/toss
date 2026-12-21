@@ -5,7 +5,7 @@ import json
 import logging
 from datetime import datetime, time, timezone
 import html
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +58,10 @@ from app.strategy.risk import (
 from app.strategy.screener import evaluate_candidate
 
 
+OPENING_QUOTE_GRACE_SECONDS = 120
+OPENING_SCAN_RETRY_DELAY_SECONDS = 2.0
+
+
 def _esc_html(value: Any) -> str:
     """Escape dynamic text for Telegram HTML parse_mode."""
     return html.escape(str(value or ""), quote=False)
@@ -87,6 +91,25 @@ class TradingEngine:
         self.cached_macro: Optional[Dict[str, Any]] = None
         self.last_universe_meta: Dict[str, Any] = {}
         self._logged_corp_info_keys: set[tuple[str, str, str]] = set()
+        # 개장 직후(open_time ~ +120초) 시세 검증 1회성 지연과 연속 실패를 구분하기 위한 상태
+        self._opening_quote_fail_counts: Dict[Tuple[str, str], int] = {}
+
+    @staticmethod
+    def _is_opening_grace_window(session: Optional[Dict[str, Any]], now_utc: datetime) -> bool:
+        """정규장 개장 시각(open_time) 기준 OPENING_QUOTE_GRACE_SECONDS 이내인지 판정합니다."""
+        if not session or not session.get("is_regular_open") or not session.get("schedule_valid", True):
+            return False
+        raw_open = str(session.get("open_time") or "").strip()
+        if not raw_open:
+            return False
+        try:
+            open_t = time.fromisoformat(raw_open)
+        except ValueError:
+            return False
+        now_kst = now_utc.astimezone(KST) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc).astimezone(KST)
+        open_dt = datetime.combine(now_kst.date(), open_t, tzinfo=KST)
+        elapsed = (now_kst - open_dt).total_seconds()
+        return 0.0 <= elapsed <= float(OPENING_QUOTE_GRACE_SECONDS)
 
     async def _log_corp_unverified_once(
         self,
@@ -312,31 +335,50 @@ class TradingEngine:
                 prefix="기업행위 공시 미확인",
             )
 
+            if mkt not in calendar_cache:
+                cal_date = now.astimezone(KST).date()
+                calendar_cache[mkt] = await get_cached_market_calendar(db, self.toss_broker, mkt, cal_date)
+            session = get_market_session_status(mkt, now, toss_calendar=calendar_cache[mkt])
+
             # 시세 유효성·실시간성·원본 시각·신선도 검증 실패 시 기존 DB 가격으로 오판하지 않도록 청산 점검 보류
+            check_now = datetime.now(timezone.utc)
+            kst_day = check_now.astimezone(KST).strftime("%Y-%m-%d")
+            fail_key = (kst_day, pos.symbol)
             quote_ok, quote_err = validate_quote_freshness(
                 quote,
-                now=datetime.now(timezone.utc),
+                now=check_now,
                 stale_seconds=stale_sec,
             )
             if not quote_ok:
-                quote_invalid_reason = f"{quote_err}({pos.symbol})로 자동 청산 점검 보류"
+                in_opening_grace = self._is_opening_grace_window(session, check_now)
+                if in_opening_grace:
+                    fail_count = self._opening_quote_fail_counts.get(fail_key, 0) + 1
+                    self._opening_quote_fail_counts[fail_key] = fail_count
+                else:
+                    fail_count = 0
+                    self._opening_quote_fail_counts.pop(fail_key, None)
+
+                # 개장 직후 1회차 실패는 다음 30초 주기 재조회로 확인하기 위해 INFO로 낮추고,
+                # 2회 연속 실패하거나 유예 구간을 벗어나면 즉시 WARN으로 격상합니다.
+                is_first_opening_delay = in_opening_grace and fail_count == 1
+                log_level = "INFO" if is_first_opening_delay else "WARN"
+                retry_note = " (개장 직후 1회차 — 다음 주기 재조회 예정)" if is_first_opening_delay else ""
+                if in_opening_grace and fail_count >= 2:
+                    retry_note = f" (개장 직후 {fail_count}회 연속 실패)"
+                quote_invalid_reason = f"{quote_err}({pos.symbol})로 자동 청산 점검 보류{retry_note}"
                 pos.last_stop_check_at = now
                 actions.append({"symbol": pos.symbol, "status": "HOLD_QUOTE_UNAVAILABLE", "reason": quote_invalid_reason})
                 await log_system(
                     db,
-                    "WARN",
+                    log_level,
                     "risk_guard",
                     f"[{active_mode}] 시세 미확인/노후화로 자동 청산 점검 보류: {pos.name}({pos.symbol})",
                     quote_invalid_reason,
                 )
                 continue
 
+            self._opening_quote_fail_counts.pop(fail_key, None)
             pos.current_price = quote.price
-
-            if mkt not in calendar_cache:
-                cal_date = now.astimezone(KST).date()
-                calendar_cache[mkt] = await get_cached_market_calendar(db, self.toss_broker, mkt, cal_date)
-            session = get_market_session_status(mkt, now, toss_calendar=calendar_cache[mkt])
 
             candles = await broker.get_daily_candles(db, pos.symbol, days=30)
             candle_check = validate_and_normalize_daily_candles(
@@ -507,6 +549,7 @@ class TradingEngine:
             "KR",
             datetime.now(KST).date(),
         )
+        kr_session = get_market_session_status("KR", datetime.now(timezone.utc), toss_calendar=kr_calendar)
         safety = evaluate_safety_status(
             config=cfg,
             balance=balance,
@@ -736,12 +779,46 @@ class TradingEngine:
                             context=f"run_scan_and_trade:{sym}:trading_suspended",
                         )
                     else:
+                        check_now = datetime.now(timezone.utc)
                         q_ok, q_err = validate_quote_freshness(
                             quote,
-                            now=datetime.now(timezone.utc),
+                            now=check_now,
                             stale_seconds=stale_sec,
                         )
-                        if not q_ok:
+                        # 개장 직후 유예 구간에서는 30분 스캔을 놓치지 않도록 짧게 대기 후 1회 재조회합니다.
+                        if not q_ok and self._is_opening_grace_window(kr_session, check_now):
+                            await asyncio.sleep(OPENING_SCAN_RETRY_DELAY_SECONDS)
+                            retry_quote = await broker.get_quote(db, sym)
+                            if getattr(retry_quote, "trading_suspended", False) is True:
+                                quote = retry_quote
+                                quote_fresh = False
+                                stage = "CORPORATE_ACTION_HOLD"
+                                block_reason = (
+                                    "[CORPORATE_ACTION_HOLD] 실시간 시세 거래정지(trading_suspended) 감지 — "
+                                    "토스 Open API 정형 권리락 데이터 부재로 임의 수량 보정을 하지 않고 안전 보류 처리합니다."
+                                )
+                                await log_system(
+                                    db,
+                                    "WARN",
+                                    "corporate_action_guard",
+                                    f"[{mode}] 거래정지 감지로 신규 매수 제외(CORPORATE_ACTION_HOLD): {cand['name']}({sym})",
+                                    block_reason,
+                                )
+                                await _notify_telegram(
+                                    db,
+                                    f"⚠️ <b>[{_esc_html(mode.upper())}] 신규 매수 제외 (CORPORATE_ACTION_HOLD)</b>\n"
+                                    f"종목: {_esc_html(cand['name'])} ({_esc_html(sym)})\n"
+                                    f"사유: {_esc_html(block_reason)}",
+                                    context=f"run_scan_and_trade:{sym}:trading_suspended",
+                                )
+                            else:
+                                quote = retry_quote
+                                q_ok, q_err = validate_quote_freshness(
+                                    quote,
+                                    now=datetime.now(timezone.utc),
+                                    stale_seconds=stale_sec,
+                                )
+                        if quote_fresh and not q_ok:
                             quote_fresh = False
                             block_reason = f"{q_err} ({sym})로 매수 차단"
                             await log_system(
