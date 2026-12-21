@@ -75,6 +75,7 @@ class OrderJournal(Base):
     market: Mapped[str] = mapped_column(String(8), default="KR", index=True)
     currency: Mapped[str] = mapped_column(String(8), default="KRW")
     order_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), default="", index=True)
     idempotency_key: Mapped[str] = mapped_column(String(64), default="", index=True)
     symbol: Mapped[str] = mapped_column(String(16), index=True)
     name: Mapped[str] = mapped_column(String(64))

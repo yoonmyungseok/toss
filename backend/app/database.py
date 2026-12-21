@@ -65,6 +65,7 @@ def _migrate_missing_columns(sync_conn) -> None:
         "order_journals": [
             ("market", "VARCHAR(8) DEFAULT 'KR'"),
             ("currency", "VARCHAR(8) DEFAULT 'KRW'"),
+            ("client_order_id", "VARCHAR(64) DEFAULT ''"),
             ("idempotency_key", "VARCHAR(64) DEFAULT ''"),
             ("applied_to_ledger", "BOOLEAN DEFAULT 0"),
             ("slippage_bps", "FLOAT DEFAULT 0.0"),

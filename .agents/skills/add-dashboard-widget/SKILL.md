@@ -15,7 +15,7 @@ description: >-
   - 원격 제어 · 설정: `frontend/src/components/ControlAndSettingsTab.tsx`
   - 전략 분석 · 백테스트: `frontend/src/components/AnalyticsAndBacktestTab.tsx`
   - AI 보고서: `frontend/src/components/ReportsTab.tsx`
-- **공용 모달/위젯**: `frontend/src/components/EmergencySellModal.tsx`, `frontend/src/components/TelemetryMonitoringPanel.tsx`
+- **공용 모달/위젯**: `frontend/src/components/EmergencySellModal.tsx`, `frontend/src/components/LinkBrokerOrderModal.tsx`, `frontend/src/components/TelemetryMonitoringPanel.tsx`
 - **최상위 라우팅/헤더**: `frontend/src/App.tsx`
 
 ## 2. 구현 체크리스트

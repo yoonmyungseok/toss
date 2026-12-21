@@ -277,7 +277,7 @@ class TradingEngine:
                 select(OrderJournal).where(
                     OrderJournal.mode == active_mode,
                     OrderJournal.side == "SELL",
-                    OrderJournal.status.in_(["PENDING", "PARTIAL"]),
+                    OrderJournal.status.in_(["PENDING", "PARTIAL", "PARTIAL_FILLED", "PENDING_CANCEL", "PENDING_REPLACE"]),
                 )
             )
         ).scalars().all()
@@ -501,7 +501,7 @@ class TradingEngine:
             await db.execute(
                 select(OrderJournal).where(
                     OrderJournal.mode == mode,
-                    OrderJournal.status.in_(["PENDING", "PARTIAL", "SUBMITTING", "UNKNOWN"]),
+                    OrderJournal.status.in_(["PENDING", "PARTIAL", "PARTIAL_FILLED", "PENDING_CANCEL", "PENDING_REPLACE", "SUBMITTING", "UNKNOWN"]),
                 )
             )
         ).scalars().all()
@@ -1003,7 +1003,7 @@ class TradingEngine:
                 select(OrderJournal).where(
                     OrderJournal.mode == mode,
                     OrderJournal.side == "SELL",
-                    OrderJournal.status.in_(["PENDING", "PARTIAL"]),
+                    OrderJournal.status.in_(["PENDING", "PARTIAL", "PARTIAL_FILLED", "PENDING_CANCEL", "PENDING_REPLACE"]),
                 )
             )
         ).scalars().all()

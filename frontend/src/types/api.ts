@@ -2,6 +2,76 @@ import type { ProviderTelemetry } from "../components/TelemetryMonitoringPanel";
 
 export type TradingMode = "paper" | "live";
 
+export interface BrokerOrderSummary {
+  order_id: string;
+  symbol: string;
+  side: string;
+  order_type: string;
+  status: string;
+  quantity: string | number | null;
+  price: string | number | null;
+  currency: string;
+  ordered_at: string | null;
+  filled_quantity: string | number | null;
+  average_filled_price: string | number | null;
+  filled_amount: string | number | null;
+}
+
+export interface UnresolvedLiveOrder {
+  journal_id: number;
+  order_id: string;
+  client_order_id?: string;
+  idempotency_key: string;
+  symbol: string;
+  name: string;
+  side: string;
+  order_type: string;
+  quantity: number;
+  price: number;
+  filled_quantity: number;
+  filled_price: number;
+  status: string;
+  diagnosis: string;
+  can_auto_reconcile: boolean;
+  blocks_new_buy: boolean;
+  operator_action: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface UnresolvedLiveOrdersResponse {
+  allow_live_trading: boolean;
+  count: number;
+  orders: UnresolvedLiveOrder[];
+}
+
+export interface LinkBrokerOrderRequest {
+  broker_order_id: string;
+  operator_note: string;
+  dry_run?: boolean;
+  confirm_price_mismatch?: boolean;
+}
+
+export interface LinkBrokerOrderResponse {
+  dry_run: boolean;
+  linked: boolean;
+  journal_id: number;
+  previous_order_id: string;
+  client_order_id?: string;
+  broker_order_id: string;
+  matched?: boolean;
+  price_mismatch?: boolean;
+  time_diff_seconds?: number | null;
+  requires_price_mismatch_confirmation?: boolean;
+  reconciled_count?: number;
+  status?: string;
+  filled_quantity?: number;
+  filled_price?: number;
+  blocks_new_buy?: boolean;
+  diagnosis?: string;
+  broker_order: BrokerOrderSummary;
+}
+
 export interface IntegrationStatus {
   configured: boolean;
   ok: boolean;

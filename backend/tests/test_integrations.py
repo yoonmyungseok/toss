@@ -371,20 +371,44 @@ async def test_toss_broker_presend_journal_unknown_recovery_and_idempotency(monk
     ).scalar_one()
     assert cnt == 1
 
-    # 재조회(reconcile_live_orders)에서 clientOrderId로 체결 내역을 찾으면 FILLED로 복구
+    # 재조회(reconcile_live_orders)에서 공식 응답(result.orders/execution)에 clientOrderId가 단일 일치하면 FILLED로 복구
     async def fake_reconcile_request(db, method, path, operation, **kwargs):
         if method == "GET" and path == "/api/v1/orders":
-            return {
-                "result": [
-                    {
-                        "orderId": "TOSS-ORD-999",
-                        "clientOrderId": res_unknown.order_id,
-                        "status": "FILLED",
-                        "filledQuantity": "2",
-                        "filledPrice": "70000",
+            status_group = (kwargs.get("params") or {}).get("status")
+            if status_group == "OPEN":
+                return {"result": {"orders": [], "nextCursor": None, "hasNext": False}}
+            if status_group == "CLOSED":
+                return {
+                    "result": {
+                        "orders": [
+                            {
+                                "orderId": "TOSS-ORD-999",
+                                "clientOrderId": res_unknown.order_id,
+                                "symbol": "005930",
+                                "side": "BUY",
+                                "orderType": "LIMIT",
+                                "timeInForce": "DAY",
+                                "status": "FILLED",
+                                "price": "70000",
+                                "quantity": "2",
+                                "currency": "KRW",
+                                "orderedAt": "2026-12-21T09:30:00.000+09:00",
+                                "canceledAt": None,
+                                "execution": {
+                                    "filledQuantity": "2",
+                                    "averageFilledPrice": "70000",
+                                    "filledAmount": "140000",
+                                    "commission": "21",
+                                    "tax": "0",
+                                    "filledAt": "2026-12-21T09:30:05.000+09:00",
+                                    "settlementDate": "2026-12-23",
+                                },
+                            }
+                        ],
+                        "nextCursor": None,
+                        "hasNext": False,
                     }
-                ]
-            }
+                }
         return None
 
     monkeypatch.setattr(broker, "_request", fake_reconcile_request)

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
+
+T = TypeVar("T")
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,6 +74,11 @@ class ExecutionCoordinator:
             except Exception:
                 logger.exception("포지션 모니터링 중 예외 발생 (mode=%s)", mode)
                 raise
+
+    async def run_with_lock(self, fn: Callable[[], Awaitable[T]]) -> T:
+        """수동 복구·제어 작업도 매매/모니터링 루프와 동일한 asyncio.Lock으로 직렬화합니다."""
+        async with self._get_lock():
+            return await fn()
 
     async def emergency_liquidate_all(
         self,

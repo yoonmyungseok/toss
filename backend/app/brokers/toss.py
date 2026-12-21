@@ -41,6 +41,123 @@ def normalize_kr_tick_price(price: float) -> int:
 
 logger = logging.getLogger("toss_trader.toss")
 
+# 토스 Open API 공식 OrderStatus 열거형 분류
+_TOSS_ACTIVE_STATUSES = frozenset(
+    {
+        "PENDING",
+        "PARTIAL_FILLED",
+        "PENDING_CANCEL",
+        "PENDING_REPLACE",
+    }
+)
+_TOSS_TERMINAL_STATUSES = frozenset(
+    {
+        "FILLED",
+        "CANCELED",
+        "REJECTED",
+        "REPLACED",
+        "CANCEL_REJECTED",
+        "REPLACE_REJECTED",
+    }
+)
+_TOSS_KNOWN_STATUSES = _TOSS_ACTIVE_STATUSES | _TOSS_TERMINAL_STATUSES
+# DB 저널에서 아직 미결/재확인 대상으로 조회하는 상태 목록 (레거시 PARTIAL 포함)
+_LIVE_UNRESOLVED_JOURNAL_STATUSES = (
+    "PENDING",
+    "PARTIAL",
+    "PARTIAL_FILLED",
+    "PENDING_CANCEL",
+    "PENDING_REPLACE",
+    "SUBMITTING",
+    "UNKNOWN",
+)
+_MAX_ORDER_LIST_PAGES = 20
+
+
+def _parse_optional_decimal(value: Any) -> Tuple[bool, Optional[float]]:
+    """숫자/문자열 decimal 필드를 파싱합니다. 누락(None/빈값)과 비정상 값을 구분합니다."""
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        if parsed != parsed or parsed in (float("inf"), float("-inf")):
+            return False, None
+        return True, parsed
+    if isinstance(value, str):
+        cleaned = value.replace(",", "").strip()
+        if not cleaned:
+            return True, None
+        try:
+            parsed = float(cleaned)
+        except ValueError:
+            return False, None
+        if parsed != parsed or parsed in (float("inf"), float("-inf")):
+            return False, None
+        return True, parsed
+    if isinstance(value, dict):
+        for key in ("value", "amount", "krw", "KRW"):
+            if key in value:
+                return _parse_optional_decimal(value[key])
+        return False, None
+    return False, None
+
+
+def _parse_execution_payload(remote: Dict[str, Any]) -> Tuple[bool, Dict[str, Any], str]:
+    """공식 Order.execution 객체를 엄격하게 검증·파싱합니다."""
+    exec_obj = remote.get("execution")
+    if not isinstance(exec_obj, dict):
+        return False, {}, "execution 객체가 누락되었거나 형식이 올바르지 않습니다."
+
+    ok_qty, raw_qty = _parse_optional_decimal(exec_obj.get("filledQuantity"))
+    if not ok_qty or raw_qty is None or raw_qty < 0:
+        return False, {}, "execution.filledQuantity가 누락되었거나 비정상입니다."
+    if abs(raw_qty - round(raw_qty)) > 1e-9:
+        return False, {}, f"execution.filledQuantity({raw_qty})가 정수가 아니어서 자동 장부 반영을 보류합니다."
+    filled_qty = int(round(raw_qty))
+
+    ok_avg, avg_price = _parse_optional_decimal(exec_obj.get("averageFilledPrice"))
+    ok_amt, filled_amount = _parse_optional_decimal(exec_obj.get("filledAmount"))
+    ok_comm, commission = _parse_optional_decimal(exec_obj.get("commission"))
+    ok_tax, tax = _parse_optional_decimal(exec_obj.get("tax"))
+
+    if not ok_avg or (avg_price is not None and avg_price < 0):
+        return False, {}, "execution.averageFilledPrice 형식이 비정상입니다."
+    if not ok_amt or (filled_amount is not None and filled_amount < 0):
+        return False, {}, "execution.filledAmount 형식이 비정상입니다."
+    if not ok_comm or (commission is not None and commission < 0):
+        return False, {}, "execution.commission 형식이 비정상입니다."
+    if not ok_tax or (tax is not None and tax < 0):
+        return False, {}, "execution.tax 형식이 비정상입니다."
+
+    if filled_qty > 0:
+        has_valid_amount = filled_amount is not None and filled_amount > 0
+        has_valid_avg = avg_price is not None and avg_price > 0
+        if not has_valid_amount and not has_valid_avg:
+            return (
+                False,
+                {},
+                "체결 수량이 양수이지만 execution.filledAmount/averageFilledPrice가 누락되었거나 0 이하입니다.",
+            )
+        cum_amount = float(filled_amount) if has_valid_amount else float(avg_price) * filled_qty
+        cum_avg = cum_amount / filled_qty
+    else:
+        cum_amount = 0.0
+        cum_avg = 0.0
+
+    return (
+        True,
+        {
+            "filled_qty": filled_qty,
+            "avg_price": cum_avg,
+            "cum_amount": cum_amount,
+            "commission": float(commission) if commission is not None else None,
+            "tax": float(tax) if tax is not None else None,
+        },
+        "",
+    )
+
 
 def _extract_decimal(value: Any, default: float = 0.0) -> float:
     """Safely parse decimal/numeric/Price-object values from Toss Open API responses."""
@@ -96,6 +213,7 @@ class TossBroker(BrokerInterface):
         self.last_error: str = ""
         self._last_http_status: Optional[int] = None
         self._last_request_ambiguous: bool = False
+        self._last_error_code: str = ""
         self.api_calls_today: int = 0
         self.api_errors_today: int = 0
 
@@ -239,6 +357,7 @@ class TossBroker(BrokerInterface):
 
         self._last_http_status = None
         self._last_request_ambiguous = False
+        self._last_error_code = ""
         account_seq: Optional[int] = None
         if require_account:
             account_seq = await self._ensure_account_seq(db)
@@ -296,6 +415,14 @@ class TossBroker(BrokerInterface):
                 ok = 200 <= resp.status_code < 300
                 self._last_http_status = resp.status_code
                 self._last_request_ambiguous = (resp.status_code >= 500)
+                if not ok:
+                    try:
+                        err_payload = resp.json()
+                        err_obj = err_payload.get("error") if isinstance(err_payload, dict) else None
+                        if isinstance(err_obj, dict) and err_obj.get("code"):
+                            self._last_error_code = str(err_obj["code"]).strip()
+                    except Exception:
+                        self._last_error_code = ""
                 err_msg = "" if ok else sanitize_text_for_logs(f"HTTP {resp.status_code}: {resp.text[:200]}")
                 await self._record_telemetry(db, operation, latency_ms, ok, err_msg)
 
@@ -626,56 +753,257 @@ class TossBroker(BrokerInterface):
             "error": "",
         }
 
+    async def _fetch_orders_by_status(
+        self,
+        db: AsyncSession,
+        status_group: str,
+        *,
+        paginate: bool = False,
+        page_limit: int = 100,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """공식 GET /api/v1/orders?status=OPEN|CLOSED 응답(result.orders/nextCursor/hasNext)을 조회합니다."""
+        collected: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        complete = True
+
+        for _ in range(_MAX_ORDER_LIST_PAGES if paginate else 1):
+            params: Dict[str, Any] = {"status": status_group}
+            if paginate:
+                params["limit"] = max(1, min(int(page_limit), 100))
+                if cursor:
+                    params["cursor"] = cursor
+
+            data = await self._request(
+                db,
+                "GET",
+                "/api/v1/orders",
+                operation=f"list_orders_{status_group.lower()}",
+                params=params,
+                require_account=True,
+            )
+            if not isinstance(data, dict):
+                complete = False
+                break
+            result = data.get("result")
+            if not isinstance(result, dict):
+                complete = False
+                break
+            orders = result.get("orders")
+            if not isinstance(orders, list):
+                complete = False
+                break
+
+            collected.extend(it for it in orders if isinstance(it, dict))
+            if not paginate:
+                break
+
+            has_next = bool(result.get("hasNext"))
+            next_cursor_raw = result.get("nextCursor")
+            next_cursor = str(next_cursor_raw).strip() if next_cursor_raw is not None else ""
+            if not has_next or not next_cursor:
+                break
+            if next_cursor in seen_cursors:
+                complete = False
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        else:
+            complete = False
+
+        return collected, complete
+
+    async def _fetch_order_detail(self, db: AsyncSession, order_id: str) -> Optional[Dict[str, Any]]:
+        """브로커가 발급한 orderId로 주문 상세(GET /api/v1/orders/{orderId})를 단건 조회합니다."""
+        data = await self._request(
+            db,
+            "GET",
+            f"/api/v1/orders/{order_id}",
+            operation="get_order_detail",
+            require_account=True,
+        )
+        if not isinstance(data, dict):
+            return None
+        result = data.get("result")
+        return result if isinstance(result, dict) else None
+
     async def reconcile_live_orders(self, db: AsyncSession) -> int:
-        """실거래(live) 미체결/부분체결/전송불명 주문을 토스 API로 조회해 OrderJournal 및 Position에 동기화합니다."""
+        """실거래(live) 미결/부분체결/전송불명 주문을 공식 토스 Open API 계약으로 동기화합니다."""
         if not settings.ALLOW_LIVE_TRADING or not self._is_configured():
             return 0
         pending = (
             await db.execute(
                 select(OrderJournal).where(
                     OrderJournal.mode == "live",
-                    OrderJournal.status.in_(["PENDING", "PARTIAL", "SUBMITTING", "UNKNOWN"]),
+                    OrderJournal.status.in_(_LIVE_UNRESOLVED_JOURNAL_STATUSES),
                 )
             )
         ).scalars().all()
         if not pending:
             return 0
 
-        data = await self._request(
-            db, "GET", "/api/v1/orders", operation="list_orders", require_account=True
-        )
-        items = (data or {}).get("result")
-        if not isinstance(items, list):
-            return 0
-        by_order_id = {str(it.get("orderId") or ""): it for it in items if it.get("orderId")}
-        # 주의: GET /api/v1/orders 응답의 clientOrderId 포함 여부 및 주문 멱등성 계약은 실계좌/문서 검증 전까지 미확인 상태입니다.
-        by_client_id = {str(it.get("clientOrderId") or ""): it for it in items if it.get("clientOrderId")}
+        open_orders, open_ok = await self._fetch_orders_by_status(db, "OPEN", paginate=False)
+        closed_orders, closed_ok = await self._fetch_orders_by_status(db, "CLOSED", paginate=True)
+
+        # 두 목록이 모두 실패하면 단건 상세 조회로 확인할 수 있는 주문만 시도합니다.
+        all_orders: List[Dict[str, Any]] = []
+        all_orders.extend(open_orders)
+        all_orders.extend(closed_orders)
+
+        by_order_id: Dict[str, Dict[str, Any]] = {}
+        by_client_id_matches: Dict[str, List[Dict[str, Any]]] = {}
+        for item in all_orders:
+            oid = str(item.get("orderId") or "").strip()
+            if oid:
+                # 같은 orderId가 OPEN/CLOSED 양쪽에 걸쳐 내려오면 뒤에 오는 CLOSED 스냅샷을 우선합니다.
+                by_order_id[oid] = item
+            # 공식 Order 스키마에는 clientOrderId가 없으나, 향후 응답에 포함될 경우 정확히 1건 일치만 허용합니다.
+            cid = str(item.get("clientOrderId") or "").strip()
+            if cid:
+                by_client_id_matches.setdefault(cid, []).append(item)
 
         updated = 0
         for row in pending:
-            remote = by_order_id.get(row.order_id) or by_client_id.get(row.order_id)
-            if not remote:
-                continue
-            if remote.get("orderId") and str(remote["orderId"]) != row.order_id:
-                row.order_id = str(remote["orderId"])
-            remote_status = str(remote.get("status") or row.status).upper()
-            filled_qty = int(_extract_decimal(remote.get("filledQuantity"), row.filled_quantity))
-            filled_price = _extract_decimal(remote.get("filledPrice"), row.filled_price or row.price)
-            delta_qty = max(0, filled_qty - int(row.filled_quantity or 0))
+            row_id = str(row.order_id or "").strip()
+            row_client_id = str(getattr(row, "client_order_id", "") or "").strip()
+            is_local_client_id = row_id.startswith("toss-") or (bool(row_client_id) and row_id == row_client_id)
+            remote: Optional[Dict[str, Any]] = by_order_id.get(row_id)
+            ambiguous_client_match = False
 
-            if delta_qty > 0 and filled_price > 0:
+            lookup_client_id = row_client_id or (row_id if is_local_client_id else "")
+            if remote is None and lookup_client_id in by_client_id_matches:
+                matches = by_client_id_matches[lookup_client_id]
+                # 같은 orderId 중복은 1건으로 합쳐서 판단하고, 서로 다른 orderId가 2건 이상이면 모호 처리합니다.
+                unique_by_oid = {
+                    str(m.get("orderId") or "").strip(): m
+                    for m in matches
+                    if str(m.get("orderId") or "").strip()
+                }
+                if len(unique_by_oid) == 1:
+                    remote = next(iter(unique_by_oid.values()))
+                elif len(unique_by_oid) > 1:
+                    ambiguous_client_match = True
+
+            # 목록에 없고 확정된 브로커 orderId가 있는 경우에만 단건 상세 조회로 보강합니다.
+            if remote is None and not ambiguous_client_match and row_id and not is_local_client_id:
+                remote = await self._fetch_order_detail(db, row_id)
+
+            if remote is None:
+                if row.status in ("SUBMITTING", "UNKNOWN") or ambiguous_client_match:
+                    if ambiguous_client_match:
+                        diag = (
+                            "조회 응답에서 동일 clientOrderId에 매칭되는 주문이 복수로 발견되어 자동 연결을 보류했습니다. "
+                            "신규 매수 차단을 유지하며 운영자 확인이 필요합니다."
+                        )
+                    elif is_local_client_id:
+                        diag = (
+                            "토스 주문 목록 공식 스펙(Order)에는 clientOrderId가 없어 브로커 orderId를 자동 식별할 수 없습니다. "
+                            "추정 매칭·자동 재주문을 수행하지 않고 신규 매수 차단을 유지합니다. 운영자 확인이 필요합니다."
+                        )
+                    elif not (open_ok and closed_ok):
+                        diag = (
+                            "주문 목록 조회가 일부 실패했거나 불완전하여 미해결 상태를 유지합니다. "
+                            "다음 주기 재조회에서 재확인합니다."
+                        )
+                    else:
+                        diag = (
+                            "브로커 주문 조회 결과에서 해당 주문을 찾지 못했습니다. "
+                            "추정 매칭·자동 재주문을 수행하지 않고 신규 매수 차단을 유지합니다."
+                        )
+                    if row.execution_assumption != diag:
+                        row.execution_assumption = diag
+                        updated += 1
+                    logger.warning(
+                        "토스 실주문 미해결 유지(order_id=%s, status=%s): %s",
+                        row.order_id,
+                        row.status,
+                        diag,
+                    )
+                continue
+
+            exec_ok, exec_data, exec_err = _parse_execution_payload(remote)
+            if not exec_ok:
+                diag = f"체결 데이터 검증 실패로 반영·종료 확정을 보류합니다: {exec_err}"
+                if row.execution_assumption != diag:
+                    row.execution_assumption = diag
+                    updated += 1
+                logger.warning("토스 실주문 체결 데이터 비정상(order_id=%s): %s", row.order_id, exec_err)
+                continue
+
+            remote_order_id = str(remote.get("orderId") or "").strip()
+            remote_status = str(remote.get("status") or "").strip().upper()
+            prev_filled_qty = max(0, int(row.filled_quantity or 0))
+            prev_filled_price = max(0.0, float(row.filled_price or 0.0))
+            prev_cum_amount = prev_filled_price * prev_filled_qty
+            prev_fee = max(0.0, float(row.fee_krw or 0.0))
+            prev_tax = max(0.0, float(row.tax_krw or 0.0))
+
+            new_filled_qty = int(exec_data["filled_qty"])
+            new_cum_amount = float(exec_data["cum_amount"])
+            new_avg_price = float(exec_data["avg_price"])
+            new_fee_raw = exec_data["commission"]
+            new_tax_raw = exec_data["tax"]
+
+            # 과거 응답 재수신 등으로 누적 체결 수량이 역행하면 기존 장부를 훼손하지 않습니다.
+            if new_filled_qty < prev_filled_qty:
+                logger.warning(
+                    "토스 실주문 과거 응답 역행 무시(order_id=%s): remote=%d < local=%d",
+                    row.order_id,
+                    new_filled_qty,
+                    prev_filled_qty,
+                )
+                continue
+
+            # 브로커가 FILLED로 내려줬으나 체결 수량이 0이면 비정상으로 보고 종료 확정하지 않습니다.
+            if remote_status == "FILLED" and new_filled_qty == 0:
+                diag = "브로커 상태가 FILLED이나 execution.filledQuantity가 0이어서 종료 확정을 보류합니다."
+                if row.execution_assumption != diag:
+                    row.execution_assumption = diag
+                    updated += 1
+                logger.warning("토스 실주문 FILLED/0주 비정상(order_id=%s)", row.order_id)
+                continue
+
+            delta_qty = new_filled_qty - prev_filled_qty
+            delta_amount = new_cum_amount - prev_cum_amount
+            if delta_qty > 0 and delta_amount <= 0:
+                diag = (
+                    f"증분 체결 수량({delta_qty}) 대비 증분 체결 금액({delta_amount:.2f})이 비정상이어서 "
+                    "장부 반영·종료 확정을 보류합니다."
+                )
+                if row.execution_assumption != diag:
+                    row.execution_assumption = diag
+                    updated += 1
+                logger.warning("토스 실주문 증분 체결 금액 비정상(order_id=%s): %s", row.order_id, diag)
+                continue
+
+            # 수수료·세금은 브로커가 누적 총액을 반환하므로 감소/중복 가산을 막아 단조 갱신합니다.
+            resolved_fee = max(prev_fee, float(new_fee_raw)) if new_fee_raw is not None else prev_fee
+            resolved_tax = max(prev_tax, float(new_tax_raw)) if new_tax_raw is not None else prev_tax
+            delta_fee = max(0.0, resolved_fee - prev_fee)
+            delta_tax = max(0.0, resolved_tax - prev_tax)
+
+            changed = False
+            if remote_order_id and remote_order_id != row.order_id:
+                if not row_client_id and is_local_client_id:
+                    row.client_order_id = row.order_id
+                row.order_id = remote_order_id
+                changed = True
+
+            if delta_qty > 0:
+                delta_price = delta_amount / delta_qty
                 pos = (
                     await db.execute(
                         select(Position).where(Position.mode == "live", Position.symbol == row.symbol)
                     )
                 ).scalar_one_or_none()
-                if (row.side or "").upper() == "BUY":
+                side_upper = (row.side or "").upper()
+                if side_upper == "BUY":
                     if pos and pos.quantity > 0:
                         new_q = pos.quantity + delta_qty
-                        pos.avg_price = ((pos.avg_price * pos.quantity) + (filled_price * delta_qty)) / new_q
+                        pos.avg_price = ((pos.avg_price * pos.quantity) + delta_amount) / new_q
                         pos.quantity = new_q
-                        pos.current_price = filled_price
-                        pos.peak_price = max(pos.peak_price, filled_price)
+                        pos.current_price = delta_price
+                        pos.peak_price = max(pos.peak_price, delta_price)
                     elif pos is None:
                         db.add(
                             Position(
@@ -685,35 +1013,70 @@ class TossBroker(BrokerInterface):
                                 symbol=row.symbol,
                                 name=row.name,
                                 quantity=delta_qty,
-                                avg_price=filled_price,
-                                current_price=filled_price,
-                                peak_price=filled_price,
+                                avg_price=delta_price,
+                                current_price=delta_price,
+                                peak_price=delta_price,
                                 entry_reason=row.reason,
                             )
                         )
                     else:
                         pos.quantity = delta_qty
-                        pos.avg_price = filled_price
-                        pos.current_price = filled_price
-                        pos.peak_price = filled_price
+                        pos.avg_price = delta_price
+                        pos.current_price = delta_price
+                        pos.peak_price = delta_price
                         pos.trailing_active = False
-                elif pos and pos.quantity > 0:
-                    pos.quantity = max(0, pos.quantity - delta_qty)
-                    pos.current_price = filled_price
-                    if pos.quantity == 0:
-                        pos.trailing_active = False
-
-            row.filled_quantity = filled_qty
-            if filled_price > 0:
-                row.filled_price = filled_price
-            if remote_status in ("FILLED", "CANCELLED", "REJECTED", "PARTIAL"):
-                row.status = remote_status
-            if filled_qty > 0:
+                elif side_upper == "SELL":
+                    if pos and pos.quantity > 0:
+                        sell_qty = min(delta_qty, pos.quantity)
+                        inc_pnl = ((delta_price - pos.avg_price) * sell_qty) - delta_fee - delta_tax
+                        row.realized_pnl_krw = float(row.realized_pnl_krw or 0.0) + inc_pnl
+                        pos.quantity = max(0, pos.quantity - delta_qty)
+                        pos.current_price = delta_price
+                        if pos.quantity == 0:
+                            pos.trailing_active = False
+                    else:
+                        logger.warning(
+                            "토스 실주문 매도 체결 대비 보유 포지션 부족(order_id=%s, symbol=%s, delta=%d)",
+                            row.order_id,
+                            row.symbol,
+                            delta_qty,
+                        )
+                row.filled_quantity = new_filled_qty
+                row.filled_price = new_avg_price
                 row.applied_to_ledger = True
-            updated += 1
+                changed = True
+            elif new_filled_qty > 0 and not row.applied_to_ledger:
+                row.applied_to_ledger = True
+                changed = True
+
+            if resolved_fee != prev_fee:
+                row.fee_krw = resolved_fee
+                changed = True
+            if resolved_tax != prev_tax:
+                row.tax_krw = resolved_tax
+                changed = True
+
+            if remote_status in _TOSS_KNOWN_STATUSES and remote_status != row.status:
+                row.status = remote_status
+                changed = True
+            elif remote_status and remote_status not in _TOSS_KNOWN_STATUSES:
+                logger.warning(
+                    "토스 실주문 알 수 없는 상태 코드 수신(order_id=%s, status=%s) — 기존 상태(%s) 유지",
+                    row.order_id,
+                    remote_status,
+                    row.status,
+                )
+
+            if changed:
+                row.execution_assumption = f"토스 Open API 체결 동기화 완료 (status={row.status}, filled={row.filled_quantity})"
+                updated += 1
 
         if updated > 0:
-            await db.commit()
+            try:
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
         return updated
 
     async def place_order(
@@ -778,6 +1141,7 @@ class TossBroker(BrokerInterface):
         journal = OrderJournal(
             mode="live",
             order_id=client_order_id,
+            client_order_id=client_order_id,
             idempotency_key=idem_key,
             symbol=symbol,
             name=name,
@@ -832,6 +1196,10 @@ class TossBroker(BrokerInterface):
             and not self._last_request_ambiguous
             and self._last_http_status is not None
             and 400 <= self._last_http_status < 500
+            and not (
+                self._last_http_status == 409
+                and (not self._last_error_code or self._last_error_code == "request-in-progress")
+            )
         ):
             journal.status = "REJECTED"
             journal.execution_assumption = f"브로커 HTTP {self._last_http_status} 거절 확정"

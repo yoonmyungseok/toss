@@ -992,6 +992,395 @@ async def get_strategy_funnel(
     }
 
 
+_LIVE_LINKABLE_STATUSES = ("UNKNOWN", "SUBMITTING")
+_LIVE_UNRESOLVED_DISPLAY_STATUSES = ("UNKNOWN", "SUBMITTING", "PENDING_CANCEL", "PENDING_REPLACE")
+_LINK_ORDER_TIME_WINDOW_SECONDS = 900.0  # 15분 초과 차이 시 오연결 가능성으로 거부
+_MARK_NOT_SUBMITTED_MIN_AGE_SECONDS = 600.0  # clientOrderId 멱등성 유효기간(10분)과 동일 기준
+
+
+class LinkBrokerOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    broker_order_id: str = Field(..., min_length=4, max_length=128)
+    operator_note: str = Field(..., min_length=2, max_length=300)
+    dry_run: bool = False
+    confirm_price_mismatch: bool = False
+
+
+class MarkOrderNotSubmittedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operator_note: str = Field(..., min_length=5, max_length=300)
+    confirm_not_found_in_broker: Literal[True]
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _to_float(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(str(raw).replace(",", "").strip())
+    except ValueError:
+        return None
+    if val != val or val in (float("inf"), float("-inf")):
+        return None
+    return val
+
+
+@router.get("/live-orders/unresolved")
+async def list_unresolved_live_orders(db: AsyncSession = Depends(get_db)):
+    """미해결 실주문(UNKNOWN/SUBMITTING/PENDING_CANCEL/PENDING_REPLACE) 목록과 진단 정보를 반환합니다."""
+    rows = (
+        await db.execute(
+            select(OrderJournal)
+            .where(
+                OrderJournal.mode == "live",
+                OrderJournal.status.in_(_LIVE_UNRESOLVED_DISPLAY_STATUSES),
+            )
+            .order_by(OrderJournal.id.desc())
+        )
+    ).scalars().all()
+    items = []
+    for r in rows:
+        oid = str(r.order_id or "").strip()
+        is_local_cid = oid.startswith("toss-")
+        can_auto = not is_local_cid and r.status in ("PENDING_CANCEL", "PENDING_REPLACE", "UNKNOWN", "SUBMITTING")
+        if r.status in _LIVE_LINKABLE_STATUSES and is_local_cid:
+            action = "토스증권 앱 주문내역에서 동일 종목·방향·수량·시각의 브로커 orderId를 확인해 수동 연결하세요."
+        elif r.status in _LIVE_LINKABLE_STATUSES:
+            action = "브로커 orderId가 이미 기록되어 있으나 조회 확인이 완료되지 않았습니다. 재조회 결과와 원장을 확인하세요."
+        else:
+            action = "취소/정정 처리 대기 중입니다. 다음 체결 동기화에서 최종 상태를 확인하세요."
+        items.append(
+            {
+                "journal_id": r.id,
+                "order_id": oid,
+                "client_order_id": str(getattr(r, "client_order_id", "") or ""),
+                "idempotency_key": r.idempotency_key,
+                "symbol": r.symbol,
+                "name": r.name,
+                "side": r.side,
+                "order_type": r.order_type,
+                "quantity": r.quantity,
+                "price": r.price,
+                "filled_quantity": r.filled_quantity,
+                "filled_price": r.filled_price,
+                "status": r.status,
+                "diagnosis": r.execution_assumption or "",
+                "can_auto_reconcile": can_auto,
+                "blocks_new_buy": True,
+                "operator_action": action,
+                "created_at": _iso_utc(r.created_at),
+                "updated_at": _iso_utc(r.updated_at),
+            }
+        )
+    return {
+        "allow_live_trading": bool(settings.ALLOW_LIVE_TRADING),
+        "count": len(items),
+        "orders": items,
+    }
+
+
+@router.post("/live-orders/{journal_id}/link-broker-order")
+async def link_broker_order(
+    journal_id: int,
+    req: LinkBrokerOrderRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """미해결 UNKNOWN/SUBMITTING 실주문에 브로커 orderId를 단건 조회 검증 후 안전하게 수동 연결합니다."""
+    if not settings.ALLOW_LIVE_TRADING:
+        raise HTTPException(
+            status_code=403,
+            detail="실거래가 비활성화(ALLOW_LIVE_TRADING=False)되어 있어 실주문 수동 연결이 차단되었습니다.",
+        )
+
+    broker_order_id = req.broker_order_id.strip()
+    if (
+        not broker_order_id
+        or broker_order_id.startswith("toss-")
+        or any(ch.isspace() or ord(ch) < 32 for ch in broker_order_id)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="유효한 브로커 orderId가 아닙니다(공백·제어문자·로컬 toss- 접두어 불가).",
+        )
+
+    async def _execute_link() -> Dict[str, Any]:
+        journal = (
+            await db.execute(select(OrderJournal).where(OrderJournal.id == journal_id))
+        ).scalar_one_or_none()
+        if journal is None:
+            raise HTTPException(status_code=404, detail="해당 주문 저널을 찾을 수 없습니다.")
+        if journal.mode != "live":
+            raise HTTPException(status_code=409, detail="실거래(live) 주문 저널만 수동 연결할 수 있습니다.")
+        if journal.status not in _LIVE_LINKABLE_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"현재 상태({journal.status})는 수동 연결 대상(UNKNOWN/SUBMITTING)이 아닙니다.",
+            )
+
+        dup = (
+            await db.execute(
+                select(OrderJournal).where(
+                    OrderJournal.order_id == broker_order_id,
+                    OrderJournal.id != journal.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if dup is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"입력한 broker_order_id는 이미 다른 주문 저널(id={dup.id})에 연결되어 있습니다.",
+            )
+
+        broker = trading_engine.toss_broker
+        if not broker._is_configured():
+            raise HTTPException(status_code=503, detail="토스증권 API 키가 설정되지 않아 브로커 주문을 확인할 수 없습니다.")
+
+        remote = await broker._fetch_order_detail(db, broker_order_id)
+        if not isinstance(remote, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="브로커 단건 상세 조회에서 해당 orderId를 확인하지 못했습니다.",
+            )
+
+        remote_oid = str(remote.get("orderId") or "").strip()
+        if remote_oid and remote_oid != broker_order_id:
+            raise HTTPException(
+                status_code=422,
+                detail="브로커 응답의 orderId가 요청한 broker_order_id와 일치하지 않습니다.",
+            )
+
+        mismatches: List[str] = []
+        remote_symbol = str(remote.get("symbol") or "").strip().upper()
+        if remote_symbol != str(journal.symbol or "").strip().upper():
+            mismatches.append(f"symbol 불일치(local={journal.symbol}, broker={remote_symbol})")
+
+        remote_side = str(remote.get("side") or "").strip().upper()
+        if remote_side != str(journal.side or "").strip().upper():
+            mismatches.append(f"side 불일치(local={journal.side}, broker={remote_side})")
+
+        remote_qty = _to_float(remote.get("quantity"))
+        if remote_qty is None or abs(remote_qty - float(journal.quantity or 0)) > 1e-9:
+            mismatches.append(f"quantity 불일치(local={journal.quantity}, broker={remote.get('quantity')})")
+
+        remote_currency = str(remote.get("currency") or "").strip().upper()
+        if remote_currency and remote_currency != str(journal.currency or "KRW").strip().upper():
+            mismatches.append(f"currency 불일치(local={journal.currency}, broker={remote_currency})")
+
+        remote_type = str(remote.get("orderType") or "").strip().upper()
+        if remote_type != str(journal.order_type or "").strip().upper():
+            mismatches.append(f"orderType 불일치(local={journal.order_type}, broker={remote_type})")
+
+        ordered_at = _parse_iso_utc(remote.get("orderedAt"))
+        journal_created = journal.created_at
+        if journal_created is not None and journal_created.tzinfo is None:
+            journal_created = journal_created.replace(tzinfo=timezone.utc)
+        time_diff_sec: Optional[float] = None
+        if ordered_at is not None and journal_created is not None:
+            time_diff_sec = abs((ordered_at - journal_created).total_seconds())
+            if time_diff_sec > _LINK_ORDER_TIME_WINDOW_SECONDS:
+                mismatches.append(
+                    f"orderedAt 시각 차이 초과({int(time_diff_sec)}초 > {int(_LINK_ORDER_TIME_WINDOW_SECONDS)}초)"
+                )
+
+        price_mismatch = False
+        remote_price = _to_float(remote.get("price"))
+        if (
+            str(journal.order_type or "").upper() == "LIMIT"
+            and remote_price is not None
+            and remote_price > 0
+            and abs(remote_price - float(journal.price or 0.0)) > 1e-6
+        ):
+            price_mismatch = True
+
+        exec_obj = remote.get("execution") if isinstance(remote.get("execution"), dict) else {}
+        broker_summary = {
+            "order_id": remote_oid or broker_order_id,
+            "symbol": remote_symbol,
+            "side": remote_side,
+            "order_type": remote_type,
+            "status": str(remote.get("status") or "").strip().upper(),
+            "quantity": remote.get("quantity"),
+            "price": remote.get("price"),
+            "currency": remote_currency,
+            "ordered_at": remote.get("orderedAt"),
+            "filled_quantity": exec_obj.get("filledQuantity"),
+            "average_filled_price": exec_obj.get("averageFilledPrice"),
+            "filled_amount": exec_obj.get("filledAmount"),
+        }
+
+        if mismatches:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "브로커 주문 정보가 로컬 저널과 일치하지 않아 연결을 거부했습니다.",
+                    "mismatches": mismatches,
+                    "broker_order": broker_summary,
+                },
+            )
+
+        if req.dry_run:
+            return {
+                "dry_run": True,
+                "linked": False,
+                "journal_id": journal.id,
+                "previous_order_id": journal.order_id,
+                "broker_order_id": broker_order_id,
+                "matched": True,
+                "price_mismatch": price_mismatch,
+                "time_diff_seconds": round(time_diff_sec, 1) if time_diff_sec is not None else None,
+                "requires_price_mismatch_confirmation": price_mismatch and not req.confirm_price_mismatch,
+                "broker_order": broker_summary,
+            }
+
+        if price_mismatch and not req.confirm_price_mismatch:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "LIMIT 주문 가격이 저널과 다릅니다. confirm_price_mismatch=true로 확인 후 연결하세요.",
+                    "local_price": journal.price,
+                    "broker_price": remote_price,
+                    "broker_order": broker_summary,
+                },
+            )
+
+        previous_order_id = journal.order_id
+        if not str(getattr(journal, "client_order_id", "") or "").strip() and str(previous_order_id or "").startswith("toss-"):
+            journal.client_order_id = previous_order_id
+        journal.order_id = broker_order_id
+        journal.execution_assumption = (
+            f"운영자 수동 연결 완료({previous_order_id} -> {broker_order_id}) — 체결 동기화 대기"
+        )
+        await db.commit()
+
+        await log_system(
+            db,
+            "WARN",
+            "live_order_recovery",
+            f"실주문 수동 연결 완료 (journal_id={journal.id}, symbol={journal.symbol})",
+            sanitize_text_for_logs(
+                f"prev_ref={mask_identifier(previous_order_id, keep_prefix=6)}, "
+                f"broker_ref={mask_identifier(broker_order_id, keep_prefix=6)}, "
+                f"note={req.operator_note.strip()}, broker_status={broker_summary['status']}, "
+                f"price_mismatch={price_mismatch}"
+            ),
+        )
+
+        reconciled_count = await broker.reconcile_live_orders(db)
+        await db.refresh(journal)
+        return {
+            "dry_run": False,
+            "linked": True,
+            "journal_id": journal.id,
+            "previous_order_id": previous_order_id,
+            "client_order_id": str(getattr(journal, "client_order_id", "") or ""),
+            "broker_order_id": broker_order_id,
+            "reconciled_count": reconciled_count,
+            "status": journal.status,
+            "filled_quantity": journal.filled_quantity,
+            "filled_price": journal.filled_price,
+            "blocks_new_buy": journal.status in ("PENDING", "PARTIAL", "PARTIAL_FILLED", "PENDING_CANCEL", "PENDING_REPLACE", "SUBMITTING", "UNKNOWN"),
+            "diagnosis": journal.execution_assumption,
+            "broker_order": broker_summary,
+        }
+
+    return await execution_coordinator.run_with_lock(_execute_link)
+
+
+@router.post("/live-orders/{journal_id}/mark-not-submitted")
+async def mark_order_not_submitted(
+    journal_id: int,
+    req: MarkOrderNotSubmittedRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """브로커에서 미접수가 최종 확인된 UNKNOWN/SUBMITTING 실주문을 최소 경과 시간(10분) 이후 수동 종결합니다."""
+    if not settings.ALLOW_LIVE_TRADING:
+        raise HTTPException(
+            status_code=403,
+            detail="실거래가 비활성화(ALLOW_LIVE_TRADING=False)되어 있어 미접수 수동 종결이 차단되었습니다.",
+        )
+
+    async def _execute_mark() -> Dict[str, Any]:
+        journal = (
+            await db.execute(select(OrderJournal).where(OrderJournal.id == journal_id))
+        ).scalar_one_or_none()
+        if journal is None:
+            raise HTTPException(status_code=404, detail="해당 주문 저널을 찾을 수 없습니다.")
+        if journal.mode != "live":
+            raise HTTPException(status_code=409, detail="실거래(live) 주문 저널만 수동 종결할 수 있습니다.")
+        if journal.status not in _LIVE_LINKABLE_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"현재 상태({journal.status})는 미접수 수동 종결 대상(UNKNOWN/SUBMITTING)이 아닙니다.",
+            )
+        if int(journal.filled_quantity or 0) > 0 or bool(journal.applied_to_ledger):
+            raise HTTPException(
+                status_code=409,
+                detail="체결 수량이 있거나 장부에 반영된 주문은 미접수로 수동 종결할 수 없습니다.",
+            )
+
+        created_at = journal.created_at
+        if created_at is None:
+            raise HTTPException(
+                status_code=409,
+                detail="주문 생성 시각을 확인할 수 없어 최소 경과 시간(10분) 가드를 통과할 수 없습니다.",
+            )
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        elapsed_sec = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
+        if elapsed_sec < _MARK_NOT_SUBMITTED_MIN_AGE_SECONDS:
+            remain_sec = int(_MARK_NOT_SUBMITTED_MIN_AGE_SECONDS - elapsed_sec)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"최소 경과 시간(10분) 미만으로 수동 종결할 수 없습니다 "
+                    f"(현재 {max(0, int(elapsed_sec))}초 경과, {max(1, remain_sec)}초 후 가능)."
+                ),
+            )
+
+        previous_status = journal.status
+        order_ref = mask_identifier(str(journal.order_id or ""), keep_prefix=6)
+        journal.status = "REJECTED"
+        journal.execution_assumption = (
+            f"운영자 미접수 확정 수동 종결 (이전={previous_status}, 경과={int(elapsed_sec)}초)"
+        )
+        await db.commit()
+
+        await log_system(
+            db,
+            "WARN",
+            "live_order_recovery",
+            f"실주문 미접수 확정 수동 종결 (journal_id={journal.id}, symbol={journal.symbol})",
+            sanitize_text_for_logs(
+                f"order_ref={order_ref}, prev_status={previous_status}, "
+                f"elapsed_sec={int(elapsed_sec)}, note={req.operator_note.strip()}"
+            ),
+        )
+        await db.refresh(journal)
+        return {
+            "journal_id": journal.id,
+            "previous_status": previous_status,
+            "status": journal.status,
+            "elapsed_seconds": int(elapsed_sec),
+            "blocks_new_buy": False,
+            "diagnosis": journal.execution_assumption,
+        }
+
+    return await execution_coordinator.run_with_lock(_execute_mark)
+
+
 @router.get("/reports")
 async def list_reports(
     report_type: Optional[str] = Query(None),

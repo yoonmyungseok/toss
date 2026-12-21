@@ -2,12 +2,15 @@ import type {
   BacktestCompareResponse,
   DashboardOverview,
   FunnelResponse,
+  LinkBrokerOrderRequest,
+  LinkBrokerOrderResponse,
   ReportItem,
   RiskConfig,
   RuntimeConfig,
   SettingHistoryItem,
   SettingPreset,
   SystemLogItem,
+  UnresolvedLiveOrdersResponse,
 } from "../types/api";
 
 export const DASHBOARD_AUTH_TOKEN_KEY = "toss_dashboard_auth_token";
@@ -73,6 +76,18 @@ function formatApiErrorDetail(errText: string, status: number): string {
     const parsed = JSON.parse(errText);
     if (typeof parsed?.detail === "string") {
       return parsed.detail;
+    }
+    if (parsed?.detail && typeof parsed.detail === "object" && !Array.isArray(parsed.detail)) {
+      const msg = typeof parsed.detail.message === "string" ? parsed.detail.message : "";
+      const mismatches = Array.isArray(parsed.detail.mismatches)
+        ? parsed.detail.mismatches.filter((m: unknown) => typeof m === "string")
+        : [];
+      if (msg && mismatches.length > 0) {
+        return `${msg} (${mismatches.join(" / ")})`;
+      }
+      if (msg) {
+        return msg;
+      }
     }
     if (Array.isArray(parsed?.detail)) {
       const messages = parsed.detail.map((item: { loc?: unknown[]; msg?: string }) => {
@@ -173,4 +188,11 @@ export const api = {
     const qs = params.toString();
     return apiFetch<SystemLogItem[]>(`/api/logs${qs ? `?${qs}` : ""}`);
   },
+  getUnresolvedLiveOrders: () =>
+    apiFetch<UnresolvedLiveOrdersResponse>("/api/live-orders/unresolved"),
+  linkBrokerOrder: (journalId: number, payload: LinkBrokerOrderRequest) =>
+    apiFetch<LinkBrokerOrderResponse>(`/api/live-orders/${journalId}/link-broker-order`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

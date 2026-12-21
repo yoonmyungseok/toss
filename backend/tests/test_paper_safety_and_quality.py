@@ -920,16 +920,40 @@ async def test_toss_broker_tick_size_and_live_order_reconcile(async_session_fact
         if path == "/api/v1/orders" and method == "POST":
             return {"result": {"orderId": "TOSS-ORD-1"}}
         if path == "/api/v1/orders" and method == "GET":
-            return {
-                "result": [
-                    {
-                        "orderId": "TOSS-ORD-1",
-                        "status": "FILLED",
-                        "filledQuantity": "2",
-                        "filledPrice": "55100",
+            status_group = (kwargs.get("params") or {}).get("status")
+            if status_group == "OPEN":
+                return {"result": {"orders": [], "nextCursor": None, "hasNext": False}}
+            if status_group == "CLOSED":
+                return {
+                    "result": {
+                        "orders": [
+                            {
+                                "orderId": "TOSS-ORD-1",
+                                "symbol": "005930",
+                                "side": "BUY",
+                                "orderType": "LIMIT",
+                                "timeInForce": "DAY",
+                                "status": "FILLED",
+                                "price": "55100",
+                                "quantity": "2",
+                                "currency": "KRW",
+                                "orderedAt": "2026-12-21T09:30:00.000+09:00",
+                                "canceledAt": None,
+                                "execution": {
+                                    "filledQuantity": "2",
+                                    "averageFilledPrice": "55100",
+                                    "filledAmount": "110200",
+                                    "commission": "16",
+                                    "tax": "0",
+                                    "filledAt": "2026-12-21T09:30:10.000+09:00",
+                                    "settlementDate": "2026-12-23",
+                                },
+                            }
+                        ],
+                        "nextCursor": None,
+                        "hasNext": False,
                     }
-                ]
-            }
+                }
         if path == "/api/v1/buying-power":
             return {"result": {"cashBuyingPower": "100000"}}
         if path == "/api/v1/holdings":

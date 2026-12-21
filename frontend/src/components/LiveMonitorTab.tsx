@@ -1,17 +1,20 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
   Globe,
+  Link2,
   ShieldAlert,
   ShieldCheck,
   TrendingUp,
   Wallet,
 } from "lucide-react";
+import { api } from "../api/client";
+import { LinkBrokerOrderModal } from "./LinkBrokerOrderModal";
 import { TelemetryMonitoringPanel } from "./TelemetryMonitoringPanel";
-import type { DashboardOverview } from "../types/api";
+import type { DashboardOverview, UnresolvedLiveOrder } from "../types/api";
 import {
   Bar,
   CartesianGrid,
@@ -95,7 +98,7 @@ const fmtLogTime = (iso?: string): { short: string; full: string } | null => {
   };
 };
 
-export const LiveMonitorTab: React.FC<Props> = ({ data }) => {
+export const LiveMonitorTab: React.FC<Props> = ({ data, onRefresh }) => {
   const [viewFilter, setViewFilter] = useState<"all" | "positions" | "candidates">("all");
   const [candidateFilter, setCandidateFilter] = useState<"ALL" | "BUY" | "SKIP">("ALL");
   const [candidateQuery, setCandidateQuery] = useState<string>("");
@@ -104,6 +107,24 @@ export const LiveMonitorTab: React.FC<Props> = ({ data }) => {
   const [selectedLogTag, setSelectedLogTag] = useState<string>("");
   const [showDailyHistory, setShowDailyHistory] = useState<boolean>(false);
   const [showLogs, setShowLogs] = useState<boolean>(true);
+  const [unresolvedOrders, setUnresolvedOrders] = useState<UnresolvedLiveOrder[]>([]);
+  const [allowLiveTrading, setAllowLiveTrading] = useState<boolean>(false);
+  const [selectedUnresolvedOrder, setSelectedUnresolvedOrder] = useState<UnresolvedLiveOrder | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string>("");
+
+  const fetchUnresolvedOrders = useCallback(async () => {
+    try {
+      const res = await api.getUnresolvedLiveOrders();
+      setUnresolvedOrders(res.orders || []);
+      setAllowLiveTrading(Boolean(res.allow_live_trading));
+    } catch {
+      // 인증 미설정 등 일시 오류 시 메인 실시간 관제 화면은 계속 유지합니다.
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchUnresolvedOrders();
+  }, [fetchUnresolvedOrders, data?.active_mode, data?.timestamp]);
 
   if (!data) {
     return <div className="p-8 text-slate-400">실시간 데이터를 불러오는 중...</div>;
@@ -197,6 +218,73 @@ export const LiveMonitorTab: React.FC<Props> = ({ data }) => {
           </div>
         )}
       </div>
+
+      {recoveryNotice && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/30 px-4 py-2.5 text-xs text-emerald-200">
+          <span>{recoveryNotice}</span>
+          <button
+            onClick={() => setRecoveryNotice("")}
+            className="text-[11px] text-emerald-300 hover:text-white"
+          >
+            닫기
+          </button>
+        </div>
+      )}
+
+      {/* 미해결 실주문(UNKNOWN/SUBMITTING/PENDING_CANCEL/PENDING_REPLACE) 경고 배너 */}
+      {unresolvedOrders.length > 0 && (
+        <div className="rounded-xl border border-amber-500/50 bg-amber-950/25 p-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-amber-300">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>미해결 실주문 {unresolvedOrders.length}건 감지 — 신규 매수 차단 유지 중</span>
+            </div>
+            {!allowLiveTrading && (
+              <span className="rounded-full bg-sky-500/20 px-2.5 py-0.5 text-[11px] font-medium text-sky-300">
+                모의 운용 모드 (수동 연결 차단)
+              </span>
+            )}
+          </div>
+          <div className="mt-3 space-y-2">
+            {unresolvedOrders.map((ord) => {
+              const linkable = ord.status === "UNKNOWN" || ord.status === "SUBMITTING";
+              return (
+                <div
+                  key={ord.journal_id}
+                  className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-500/25 bg-slate-950/60 p-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-white">
+                        {ord.name} ({ord.symbol})
+                      </span>
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                        {ord.status}
+                      </span>
+                      <span className="text-[11px] text-slate-300">
+                        {ord.side} {ord.quantity}주 · {ord.order_type} {fmtKRW(ord.price)}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-400">
+                      저널 #{ord.journal_id} · 주문 ID: {ord.order_id}
+                    </div>
+                    <div className="text-[11px] text-amber-200/90">{ord.diagnosis || ord.operator_action}</div>
+                  </div>
+                  {linkable && (
+                    <button
+                      onClick={() => setSelectedUnresolvedOrder(ord)}
+                      className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      {allowLiveTrading ? "수동 연결" : "진단/상세 보기"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Top Status Strip: Connection, Safety, Assets, Market Regime */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
@@ -856,6 +944,17 @@ export const LiveMonitorTab: React.FC<Props> = ({ data }) => {
             </>
           )}
         </div>
+      <LinkBrokerOrderModal
+        open={selectedUnresolvedOrder !== null}
+        order={selectedUnresolvedOrder}
+        allowLiveTrading={allowLiveTrading}
+        onClose={() => setSelectedUnresolvedOrder(null)}
+        onLinked={(msg) => {
+          setRecoveryNotice(msg);
+          void fetchUnresolvedOrders();
+          onRefresh();
+        }}
+      />
     </div>
   );
 };

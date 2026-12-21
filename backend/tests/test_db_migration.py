@@ -128,6 +128,7 @@ async def test_init_db_migrates_legacy_schema_and_enforces_idempotency_index(
             }
 
             assert "circuit_breaker_triggered" in acct_cols
+            assert "client_order_id" in order_cols
             assert "eligible_after" in order_cols
             assert "eligible_after" in candidate_cols
             assert "uq_order_mode_idem" in order_indexes
