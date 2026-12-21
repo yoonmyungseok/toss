@@ -32,6 +32,51 @@ interface Props {
 const fmtKRW = (v: number) => `${Math.round(v || 0).toLocaleString("ko-KR")}원`;
 const fmtPrice = (v: number, _currency?: string) => fmtKRW(v);
 
+interface TooltipPayloadItem {
+  dataKey?: string | number;
+  name?: string;
+  value?: number | string;
+}
+
+interface EquityChartTooltipProps {
+  active?: boolean;
+  label?: string;
+  payload?: TooltipPayloadItem[];
+}
+
+// Recharts Bar가 Cell로만 색상을 지정하면 기본 툴팁 색이 검정으로 떨어지므로 커스텀 툴팁으로 포맷과 색상을 명시한다.
+const EquityChartTooltip: React.FC<EquityChartTooltipProps> = ({ active, label, payload }) => {
+  if (!active || !payload || payload.length === 0) return null;
+
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs shadow-lg">
+      <div className="mb-1 text-slate-300">{label}</div>
+      <div className="space-y-0.5">
+        {payload.map((entry, idx) => {
+          const num = Number(entry.value ?? 0);
+          const isPnl = entry.dataKey === "daily_pnl_krw";
+          const colorClass = isPnl
+            ? num > 0
+              ? "text-emerald-400"
+              : num < 0
+                ? "text-rose-400"
+                : "text-slate-300"
+            : entry.dataKey === "total_equity_krw"
+              ? "text-indigo-300"
+              : "text-slate-100";
+          const formatted = isPnl && num > 0 ? `+${fmtKRW(num)}` : fmtKRW(num);
+          return (
+            <div key={`${entry.dataKey ?? idx}`} className="flex items-center justify-between gap-3">
+              <span className="text-slate-400">{entry.name}</span>
+              <span className={`font-medium tabular-nums ${colorClass}`}>{formatted}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
 const fmtLogTime = (iso?: string): { short: string; full: string } | null => {
   if (!iso) return null;
   const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
@@ -427,7 +472,8 @@ export const LiveMonitorTab: React.FC<Props> = ({ data }) => {
                 <YAxis yAxisId="equity" domain={["auto", "auto"]} tick={{ fill: "#94a3b8", fontSize: 10 }} />
                 <YAxis yAxisId="pnl" orientation="right" hide />
                 <Tooltip
-                  contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", fontSize: 12 }}
+                  cursor={{ fill: "rgba(148, 163, 184, 0.1)" }}
+                  content={<EquityChartTooltip />}
                 />
                 <Bar yAxisId="pnl" dataKey="daily_pnl_krw" name="일일 손익(원)" radius={[3, 3, 0, 0]}>
                   {equity_curve.map((entry, idx) => (
