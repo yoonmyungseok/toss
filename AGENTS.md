@@ -26,7 +26,7 @@
 
 ## 2. 절대 준수 안전 규칙 (Safety & Risk Guardrails)
 1. **모의 운용 전용 범위 및 실거래 전환 선행 조건**: `Settings.ALLOW_LIVE_TRADING` 기본값은 `False`이며 `trading_mode` 기본값은 `paper`입니다. `ALLOW_LIVE_TRADING=False`인 동안 `TossBroker.place_order`와 `runtime_config` API/프리셋 경로는 실거래 전환 및 실주문을 구조적으로 차단합니다. 실거래 전환은 (a) 사용자의 명시적 승인, (b) `ALLOW_LIVE_TRADING=True` 환경변수 설정, (c) 토스증권 Open API 실계좌·키 및 호가/주문 스펙 검증, (d) 모의 운용·백테스트 검증 완료를 모두 충족한 경우에만 수행할 수 있습니다.
-2. **일일 손실 한도 우회 금지**: `backend/app/strategy/risk.py`의 일일 누적 손실 `-5%` 서킷브레이커(DB 영속 Sticky 플래그 `AccountSnapshot.circuit_breaker_triggered` 포함) 및 종목당 손절(`-5%` 기본)/트레일링 익절(`+7%`/`-2.5%`) 로직을 임의로 비활성화하거나 우회하는 코드를 작성하지 마세요.
+2. **일일 손실 한도 우회 금지**: `backend/app/strategy/risk.py`의 일일 누적 손실 `-5%` 서킷브레이커(DB 영속 Sticky 플래그 `AccountSnapshot.circuit_breaker_triggered` 포함) 및 종목당 손절(`-5%` 기본)/본절 보호(`+4.5%` 도달 시 `+0.6%` 하단)/트레일링 익절(`+7%`/`-2.5%`, 고점 수익률 `peak_pnl_pct` 기준 활성화) 로직을 임의로 비활성화하거나 우회하는 코드를 작성하지 마세요.
 3. **모드 임의 전환 금지**: 사용자의 명시적 요청 없이 `trading_mode` 기본값을 `paper`에서 `live`로 변경하거나, 테스트 중 실전 주문을 발생시키지 마세요.
 4. **시크릿 보호**: `backend/.env`, API Key/Secret, 텔레그램 토큰, DB 파일(`*.db`)을 코드에 하드코딩하거나 커밋하지 마세요.
 5. **Python 3.9 호환성**: 백엔드 파일은 `from __future__ import annotations`를 유지하고, Pydantic/SQLAlchemy 런타임 타입에서는 `Optional[...]`, `List[...]`, `Dict[...]`를 사용하세요.

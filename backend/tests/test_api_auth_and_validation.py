@@ -141,6 +141,9 @@ def test_websocket_live_auth_rejects_4401_and_accepts_valid_token(
     [
         {"risk": {"daily_loss_limit_pct": -999}},
         {"risk": {"stop_loss_pct": 10}},
+        {"risk": {"breakeven_trigger_pct": -1.0}},
+        {"risk": {"breakeven_floor_pct": -0.5}},
+        {"risk": {"breakeven_trigger_pct": 3.0, "breakeven_floor_pct": 3.0}},
         {"risk": {"trailing_trigger_pct": 0.2}},
         {"risk": {"trailing_drop_pct": 25.0}},
         {"risk": {"max_positions": 0}},

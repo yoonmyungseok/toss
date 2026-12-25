@@ -253,6 +253,8 @@ def compute_indicators(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
     ).max(axis=1)
     atr14 = float(tr.rolling(14).mean().iloc[-1]) if len(df) >= 14 else float(tr.mean())
     last_close = float(close.iloc[-1])
+    prev_day_close = float(close.iloc[-2]) if len(df) >= 2 else 0.0
+    change_pct = ((last_close / prev_day_close) - 1.0) * 100.0 if prev_day_close > 0 else 0.0
     atr14_pct = (atr14 / last_close * 100.0) if last_close > 0 else 0.0
 
     # 최근 20일 평균 거래대금 및 최근 10일 데이터 품질 점검
@@ -269,6 +271,7 @@ def compute_indicators(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
         "candle_count": int(len(df)),
         "last_date": str(df["date"].iloc[-1]) if "date" in df.columns else "",
         "last_close": last_close,
+        "change_pct": round(change_pct, 2),
         "ma5": round(ma5, 4),
         "ma20": round(ma20, 4),
         "ma60": round(ma60, 4),

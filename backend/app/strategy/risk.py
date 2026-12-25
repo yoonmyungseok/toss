@@ -116,14 +116,16 @@ def check_position_exit(
     trailing_trigger_pct: float = 7.0,
     trailing_drop_pct: float = 2.5,
     *,
+    breakeven_trigger_pct: float = 4.5,
+    breakeven_floor_pct: float = 0.6,
     below_ma20: bool = False,
     exit_on_below_ma20: bool = False,
     holding_days: int = 0,
     max_holding_days: int = 0,
 ) -> Tuple[bool, str, bool, float]:
     """
-    보유 종목의 매도 조건(손절, 트레일링 익절, 추세 이탈, 최대 보유 기간)을 평가합니다.
-    주의: 휴장·거래정지·가격 급변(갭 하락) 시 손절 기준 가격에 체결을 보장하지 않으며,
+    보유 종목의 매도 조건(손절, 트레일링 익절, 본절 보호, 추세 이탈, 최대 보유 기간)을 평가합니다.
+    주의: 휴장·거래정지·가격 급변(갭 하락) 시 손절·본절 기준 가격에 체결을 보장하지 않으며,
     실제 모의 체결은 다음 거래일 가용 가격으로 처리됩니다.
     """
     if avg_price <= 0 or current_price <= 0:
@@ -131,22 +133,38 @@ def check_position_exit(
 
     new_peak = max(peak_price, current_price)
     pnl_pct = (current_price / avg_price - 1.0) * 100.0
+    peak_pnl_pct = (new_peak / avg_price - 1.0) * 100.0
+    eps = 1e-9
 
     # 1. 손절 기준 도달
-    if pnl_pct <= stop_loss_pct:
+    if pnl_pct <= stop_loss_pct + eps:
         return True, f"손절 기준 도달 ({pnl_pct:.2f}% <= {stop_loss_pct:.1f}%, 갭 하락 시 다음 가용 가격 체결)", trailing_active, new_peak
 
-    # 2. 트레일링 익절 발동
-    new_trailing = trailing_active or (pnl_pct >= trailing_trigger_pct)
+    # 2. 트레일링 익절 발동 (폴링 간격 내 고점 돌파 누락 방지를 위해 고점 수익률 기준 사용)
+    new_trailing = trailing_active or (peak_pnl_pct >= trailing_trigger_pct - eps)
     if new_trailing and new_peak > 0:
         drawdown_from_peak = (current_price / new_peak - 1.0) * 100.0
-        if drawdown_from_peak <= -abs(trailing_drop_pct):
+        if drawdown_from_peak <= -abs(trailing_drop_pct) + eps:
             return (
                 True,
                 f"트레일링 익절 발동 (고점 {new_peak:,.2f} 대비 {drawdown_from_peak:.2f}% 하락, 수익률 {pnl_pct:.2f}%)",
                 new_trailing,
                 new_peak,
             )
+
+    # 2-1. 본절 보호 (트레일링 미발동 구간에서 +수익 반납 손실 차단)
+    if (
+        not new_trailing
+        and breakeven_trigger_pct > 0
+        and peak_pnl_pct >= breakeven_trigger_pct - eps
+        and pnl_pct <= breakeven_floor_pct + eps
+    ):
+        return (
+            True,
+            f"본절 보호 청산 (고점 +{peak_pnl_pct:.2f}% 도달 후 수익률 {pnl_pct:.2f}% <= +{breakeven_floor_pct:.2f}%)",
+            new_trailing,
+            new_peak,
+        )
 
     # 3. 추세 이탈 (확정 일봉 종가가 20일 이동평균선 하회)
     if exit_on_below_ma20 and below_ma20:

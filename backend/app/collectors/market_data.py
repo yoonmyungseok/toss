@@ -162,7 +162,14 @@ def _select_universe_slot_items(
         sym = str(row.get("symbol") or "").strip()
         if sym in by_symbol and sym not in seen_seed:
             seen_seed.add(sym)
-            matched_seeds.append(by_symbol[sym])
+            merged = dict(by_symbol[sym])
+            if not float(merged.get("price") or 0.0) and float(row.get("price") or 0.0) > 0:
+                merged["price"] = float(row["price"])
+            if not float(merged.get("change_pct") or 0.0) and row.get("change_pct") is not None:
+                merged["change_pct"] = float(row.get("change_pct") or 0.0)
+            if not float(merged.get("trading_value") or 0.0) and float(row.get("trading_value") or 0.0) > 0:
+                merged["trading_value"] = float(row["trading_value"])
+            matched_seeds.append(merged)
 
     seed_quota = min(len(matched_seeds), limit // 2) if matched_seeds else 0
     picked_seeds: List[Dict[str, Any]] = []

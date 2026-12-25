@@ -31,6 +31,8 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
     "risk": {
         "daily_loss_limit_pct": -5.0,
         "stop_loss_pct": -5.0,
+        "breakeven_trigger_pct": 4.5,    # 고점 수익률 도달 시 본절 보호 활성화 (0이면 비활성화)
+        "breakeven_floor_pct": 0.6,      # 본절 보호 하단 수익률 (왕복 거래비용 추정치 상회)
         "trailing_trigger_pct": 7.0,
         "trailing_drop_pct": 2.5,
         "max_positions": 3,
@@ -88,6 +90,8 @@ DEFAULT_PRESETS = [
             "risk": {
                 **DEFAULT_RUNTIME_CONFIG["risk"],
                 "stop_loss_pct": -4.0,
+                "breakeven_trigger_pct": 3.5,
+                "breakeven_floor_pct": 0.6,
                 "trailing_trigger_pct": 5.5,
                 "trailing_drop_pct": 2.0,
                 "max_positions": 2,
@@ -104,6 +108,8 @@ DEFAULT_PRESETS = [
             "risk": {
                 **DEFAULT_RUNTIME_CONFIG["risk"],
                 "stop_loss_pct": -5.0,
+                "breakeven_trigger_pct": 5.5,
+                "breakeven_floor_pct": 0.6,
                 "trailing_trigger_pct": 9.0,
                 "trailing_drop_pct": 3.5,
                 "max_positions": 3,

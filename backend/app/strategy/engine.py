@@ -413,6 +413,8 @@ class TradingEngine:
                 stop_loss_pct=float(risk_cfg.get("stop_loss_pct", -5.0)),
                 trailing_trigger_pct=float(risk_cfg.get("trailing_trigger_pct", 7.0)),
                 trailing_drop_pct=float(risk_cfg.get("trailing_drop_pct", 2.5)),
+                breakeven_trigger_pct=float(risk_cfg.get("breakeven_trigger_pct", 4.5)),
+                breakeven_floor_pct=float(risk_cfg.get("breakeven_floor_pct", 0.6)),
                 below_ma20=below_ma20,
                 exit_on_below_ma20=bool(risk_cfg.get("exit_on_below_ma20", True)),
                 holding_days=holding_days,
@@ -1343,13 +1345,23 @@ class TradingEngine:
             stop_pct = float(risk_params.get("stop_loss_pct", -5.0))
             trig_pct = float(risk_params.get("trailing_trigger_pct", 7.0))
             drop_pct = float(risk_params.get("trailing_drop_pct", 2.5))
+            be_trig_pct = float(risk_params.get("breakeven_trigger_pct", 4.5))
+            be_floor_pct = float(risk_params.get("breakeven_floor_pct", 0.6))
 
             window = candles[-days:]
             for idx, c in enumerate(window):
                 price = float(c["close"])
                 if qty > 0:
                     sell, _, trailing, peak = check_position_exit(
-                        avg, price, peak, trailing, stop_pct, trig_pct, drop_pct
+                        avg,
+                        price,
+                        peak,
+                        trailing,
+                        stop_pct,
+                        trig_pct,
+                        drop_pct,
+                        breakeven_trigger_pct=be_trig_pct,
+                        breakeven_floor_pct=be_floor_pct,
                     )
                     if sell:
                         pnl = (price - avg) * qty

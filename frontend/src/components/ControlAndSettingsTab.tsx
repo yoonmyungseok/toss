@@ -218,6 +218,34 @@ export const ControlAndSettingsTab: React.FC<Props> = ({ activeMode, newBuyEnabl
                 />
               </label>
               <label className="space-y-1">
+                <span className="text-slate-400">본절 보호 발동 (%) (0=해제)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  max="30"
+                  value={config.risk?.breakeven_trigger_pct ?? 4.5}
+                  onChange={(e) =>
+                    setConfig({ ...config, risk: { ...config.risk, breakeven_trigger_pct: Number(e.target.value) } })
+                  }
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">본절 보호 하단 (%)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="15"
+                  value={config.risk?.breakeven_floor_pct ?? 0.6}
+                  onChange={(e) =>
+                    setConfig({ ...config, risk: { ...config.risk, breakeven_floor_pct: Number(e.target.value) } })
+                  }
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
+                />
+              </label>
+              <label className="space-y-1">
                 <span className="text-slate-400">트레일링 익절 활성화 (%)</span>
                 <input
                   type="number"
@@ -560,10 +588,11 @@ export const ControlAndSettingsTab: React.FC<Props> = ({ activeMode, newBuyEnabl
               </p>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div className="font-semibold text-emerald-300">트레일링 익절</div>
+              <div className="font-semibold text-emerald-300">본절 보호 & 트레일링 익절</div>
               <p className="mt-1.5 leading-relaxed text-slate-400">
-                수익률 +{config.risk?.trailing_trigger_pct}% 도달 시 트레일링 활성화, 이후 고점 대비 -
-                {config.risk?.trailing_drop_pct}% 하락 시 자동 익절 청산.
+                고점 +{config.risk?.breakeven_trigger_pct ?? 4.5}% 도달 시 본절 하단 +
+                {config.risk?.breakeven_floor_pct ?? 0.6}% 보호 활성화, 고점 +{config.risk?.trailing_trigger_pct}% 도달 시
+                트레일링 활성화 후 고점 대비 -{config.risk?.trailing_drop_pct}% 하락 시 자동 익절 청산.
               </p>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">

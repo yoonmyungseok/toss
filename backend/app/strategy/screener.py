@@ -222,7 +222,11 @@ def _build_result(
         "security_type": sec_type,
         "scan_source": str(item.get("scan_source") or ""),
         "price": float(indicators.get("last_close") or item.get("price") or 0.0),
-        "change_pct": float(item.get("change_pct") or 0.0),
+        "change_pct": float(
+            indicators["change_pct"]
+            if "change_pct" in indicators and indicators.get("change_pct") is not None
+            else (item.get("change_pct") or 0.0)
+        ),
         "selected": selected,
         "selection_status": "SELECTED" if selected else "EXCLUDED",
         "selection_reason": (

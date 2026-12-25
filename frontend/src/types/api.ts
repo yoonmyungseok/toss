@@ -194,6 +194,9 @@ export interface PositionItem {
   holding_days: number;
   max_holding_days: number;
   stop_loss_pct: number;
+  breakeven_active?: boolean;
+  breakeven_trigger_pct?: number;
+  breakeven_floor_pct?: number;
   trailing_active: boolean;
   trailing_trigger_pct: number;
   trailing_drop_pct: number;
@@ -362,6 +365,8 @@ export interface DashboardOverview {
 export interface RiskConfig {
   daily_loss_limit_pct: number;
   stop_loss_pct: number;
+  breakeven_trigger_pct?: number;
+  breakeven_floor_pct?: number;
   trailing_trigger_pct: number;
   trailing_drop_pct: number;
   max_positions: number;

@@ -224,6 +224,9 @@ class TossBroker(BrokerInterface):
         # 종목 목록은 짧게 재사용하되 실패한 응답은 캐시하지 않습니다.
         self._stock_list_cache: Dict[Tuple[Any, ...], Tuple[float, List[Dict[str, Any]]]] = {}
         self._stock_info_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        # /api/v1/stocks/all 연속 호출 시 초당 호출 제한(HTTP 429) 완화를 위한 최소 간격
+        self._last_list_stocks_request_at: float = 0.0
+        self._list_stocks_min_interval_sec: float = 1.1
 
     def _is_configured(self) -> bool:
         return bool(
@@ -563,6 +566,11 @@ class TossBroker(BrokerInterface):
             params["securityType"] = security_type
         if common_share is not None:
             params["commonShare"] = "true" if common_share else "false"
+        if self._last_list_stocks_request_at > 0 and self._list_stocks_min_interval_sec > 0:
+            elapsed = time.monotonic() - self._last_list_stocks_request_at
+            if elapsed < self._list_stocks_min_interval_sec:
+                await asyncio.sleep(self._list_stocks_min_interval_sec - elapsed)
+        self._last_list_stocks_request_at = time.monotonic()
         data = await self._request(
             db,
             "GET",
@@ -570,6 +578,7 @@ class TossBroker(BrokerInterface):
             operation="list_stocks",
             params=params,
         )
+        self._last_list_stocks_request_at = time.monotonic()
         if not data or not isinstance(data.get("result"), list):
             return []
         rows = data["result"]

@@ -623,3 +623,98 @@ async def test_scan_recovers_from_idle_stale_last_success_via_probe(tmp_path):
             assert res["safety"]["new_buy_allowed"] is True
 
     await engine.dispose()
+
+
+def test_breakeven_protection_and_peak_trailing_activation():
+    """본절 보호(4.5%/+0.6%) 및 고점 수익률(peak_pnl_pct) 기준 트레일링 활성화 경계 조건을 검증합니다."""
+    # 1) 고점이 본절 발동선(+4.5%) 미만이면 본절 보호 미발동
+    sell, _, trailing, _ = check_position_exit(
+        avg_price=10000.0,
+        current_price=10050.0,  # +0.5%
+        peak_price=10440.0,     # +4.4%
+        trailing_active=False,
+        breakeven_trigger_pct=4.5,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is False
+    assert trailing is False
+
+    # 2) 고점 +4.5% 이상 도달했으나 현재 수익률이 하단(+0.6%) 초과면 보유 유지
+    sell, _, trailing, _ = check_position_exit(
+        avg_price=10000.0,
+        current_price=10100.0,  # +1.0%
+        peak_price=10500.0,     # +5.0%
+        trailing_active=False,
+        breakeven_trigger_pct=4.5,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is False
+    assert trailing is False
+
+    # 3) 고점 +5.81% 도달 후 하단(+0.6%) 이하 하락 시 본절 보호 청산
+    sell, reason, trailing, _ = check_position_exit(
+        avg_price=10000.0,
+        current_price=10060.0,  # +0.6%
+        peak_price=10581.0,     # +5.81%
+        trailing_active=False,
+        breakeven_trigger_pct=4.5,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is True
+    assert "본절 보호" in reason
+    assert trailing is False
+
+    # 4) breakeven_trigger_pct=0 이면 본절 보호 비활성화
+    sell, _, _, _ = check_position_exit(
+        avg_price=10000.0,
+        current_price=10020.0,
+        peak_price=10581.0,
+        trailing_active=False,
+        breakeven_trigger_pct=0.0,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is False
+
+    # 5) 폴링 간격 사이 고점 +7.2% 도달 후 현재가 +6.8%로 내려온 경우에도 peak_pnl_pct 기준으로 트레일링 활성화
+    sell, _, trailing, peak = check_position_exit(
+        avg_price=10000.0,
+        current_price=10680.0,  # +6.8% (< 7.0%)
+        peak_price=10720.0,     # +7.2% (>= 7.0%)
+        trailing_active=False,
+        trailing_trigger_pct=7.0,
+        trailing_drop_pct=2.5,
+        breakeven_trigger_pct=4.5,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is False
+    assert trailing is True
+    assert peak == 10720.0
+
+    # 6) 고점 +7.2% 도달 후 고점 대비 -2.5% 이상 하락 시 본절 보호가 아닌 트레일링 익절 발동
+    sell, reason, trailing, _ = check_position_exit(
+        avg_price=10000.0,
+        current_price=10440.0,  # 고점 대비 -2.61%
+        peak_price=10720.0,
+        trailing_active=False,
+        trailing_trigger_pct=7.0,
+        trailing_drop_pct=2.5,
+        breakeven_trigger_pct=4.5,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is True
+    assert "트레일링 익절" in reason
+    assert trailing is True
+
+    # 7) 갭 하락으로 손절선(-5.0%) 하회 시 손절이 최우선
+    sell, reason, _, _ = check_position_exit(
+        avg_price=10000.0,
+        current_price=9490.0,
+        peak_price=10550.0,
+        trailing_active=False,
+        stop_loss_pct=-5.0,
+        breakeven_trigger_pct=4.5,
+        breakeven_floor_pct=0.6,
+    )
+    assert sell is True
+    assert "손절" in reason
+

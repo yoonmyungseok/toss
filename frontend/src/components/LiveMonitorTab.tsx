@@ -481,9 +481,10 @@ export const LiveMonitorTab: React.FC<Props> = ({ data, onRefresh }) => {
                 <tbody className="divide-y divide-slate-800/70">
                   {positions.map((p) => {
                     const evalKrw = (p.current_price || 0) * (p.quantity || 0);
-                    const stopPrice = (p.avg_price || 0) * (1 + (p.stop_loss_pct ?? -4) / 100);
-                    const trailingTriggerPrice = (p.avg_price || 0) * (1 + (p.trailing_trigger_pct ?? 6) / 100);
-                    const trailingExitPrice = (p.peak_price || p.current_price || 0) * (1 - (p.trailing_drop_pct ?? 2) / 100);
+                    const stopPrice = (p.avg_price || 0) * (1 + (p.stop_loss_pct ?? -5) / 100);
+                    const breakevenFloorPrice = (p.avg_price || 0) * (1 + (p.breakeven_floor_pct ?? 0.6) / 100);
+                    const trailingTriggerPrice = (p.avg_price || 0) * (1 + (p.trailing_trigger_pct ?? 7) / 100);
+                    const trailingExitPrice = (p.peak_price || p.current_price || 0) * (1 - (p.trailing_drop_pct ?? 2.5) / 100);
                     return (
                     <tr key={p.id}>
                       <td className="py-2.5 pr-3 font-medium text-slate-200">
@@ -516,8 +517,12 @@ export const LiveMonitorTab: React.FC<Props> = ({ data, onRefresh }) => {
                         </div>
                       </td>
                       <td className="py-2.5 pr-3 text-right text-[11px]">
-                        <div className="text-rose-300">
-                          {p.trailing_active ? `청산선 ${fmtKRW(trailingExitPrice)}` : `손절 ${fmtKRW(stopPrice)}`}
+                        <div className={p.breakeven_active ? "text-amber-300" : "text-rose-300"}>
+                          {p.trailing_active
+                            ? `청산선 ${fmtKRW(trailingExitPrice)}`
+                            : p.breakeven_active
+                              ? `본절선 ${fmtKRW(breakevenFloorPrice)}`
+                              : `손절 ${fmtKRW(stopPrice)}`}
                         </div>
                         <div className="text-emerald-300">목표 {fmtKRW(trailingTriggerPrice)}</div>
                       </td>
@@ -525,6 +530,10 @@ export const LiveMonitorTab: React.FC<Props> = ({ data, onRefresh }) => {
                         {p.trailing_active ? (
                           <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
                             트레일링 ON (고점대비 {p.peak_drawdown_pct}%)
+                          </span>
+                        ) : p.breakeven_active ? (
+                          <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] text-amber-300">
+                            본절 보호 ON (+{p.breakeven_floor_pct ?? 0.6}%)
                           </span>
                         ) : (
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">

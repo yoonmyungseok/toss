@@ -27,6 +27,8 @@ def _simulate_window(
     slippage_bps = float(cost_cfg.get("kr_slippage_bps", 10.0))
 
     stop_loss_pct = float(risk_cfg.get("stop_loss_pct", -5.0))
+    breakeven_trigger_pct = float(risk_cfg.get("breakeven_trigger_pct", 4.5))
+    breakeven_floor_pct = float(risk_cfg.get("breakeven_floor_pct", 0.6))
     trailing_trigger_pct = float(risk_cfg.get("trailing_trigger_pct", 7.0))
     trailing_drop_pct = float(risk_cfg.get("trailing_drop_pct", 2.5))
     max_holding_days = int(risk_cfg.get("max_holding_days", 15))
@@ -110,6 +112,8 @@ def _simulate_window(
                     stop_loss_pct=stop_loss_pct,
                     trailing_trigger_pct=trailing_trigger_pct,
                     trailing_drop_pct=trailing_drop_pct,
+                    breakeven_trigger_pct=breakeven_trigger_pct,
+                    breakeven_floor_pct=breakeven_floor_pct,
                     below_ma20=not bool(ind.get("above_ma20", True)),
                     exit_on_below_ma20=exit_on_below_ma20,
                     holding_days=holding_days,

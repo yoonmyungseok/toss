@@ -388,6 +388,8 @@ class RiskConfigSchema(BaseModel):
 
     daily_loss_limit_pct: Optional[float] = Field(default=None, ge=-20.0, le=-0.5)
     stop_loss_pct: Optional[float] = Field(default=None, ge=-20.0, le=-0.5)
+    breakeven_trigger_pct: Optional[float] = Field(default=None, ge=0.0, le=30.0)
+    breakeven_floor_pct: Optional[float] = Field(default=None, ge=0.0, le=15.0)
     trailing_trigger_pct: Optional[float] = Field(default=None, ge=1.0, le=50.0)
     trailing_drop_pct: Optional[float] = Field(default=None, ge=0.5, le=20.0)
     max_positions: Optional[int] = Field(default=None, ge=1, le=20)
@@ -396,6 +398,17 @@ class RiskConfigSchema(BaseModel):
     exit_on_below_ma20: Optional[bool] = None
     min_cash_reserve_pct: Optional[float] = Field(default=None, ge=0.0, le=90.0)
     stale_quote_seconds: Optional[int] = Field(default=None, ge=30, le=86400)
+
+    @model_validator(mode="after")
+    def validate_breakeven_bounds(self) -> "RiskConfigSchema":
+        if (
+            self.breakeven_trigger_pct is not None
+            and self.breakeven_floor_pct is not None
+            and self.breakeven_trigger_pct > 0
+            and self.breakeven_floor_pct >= self.breakeven_trigger_pct
+        ):
+            raise ValueError("본절 보호 하단 수익률(breakeven_floor_pct)은 발동 기준(breakeven_trigger_pct)보다 작아야 합니다.")
+        return self
 
 
 class CostsConfigSchema(BaseModel):
@@ -611,6 +624,15 @@ async def get_dashboard_overview(
                 "holding_days": max(0, (now_utc - (p.opened_at.replace(tzinfo=timezone.utc) if p.opened_at.tzinfo is None else p.opened_at)).days),
                 "max_holding_days": p.max_holding_days or int(cfg.get("risk", {}).get("max_holding_days", 15)),
                 "stop_loss_pct": p.stop_loss_pct,
+                "breakeven_active": bool(
+                    not p.trailing_active
+                    and float(cfg.get("risk", {}).get("breakeven_trigger_pct", 4.5)) > 0
+                    and p.avg_price > 0
+                    and ((max(p.peak_price, p.current_price) / p.avg_price - 1.0) * 100.0)
+                    >= float(cfg.get("risk", {}).get("breakeven_trigger_pct", 4.5)) - 1e-9
+                ),
+                "breakeven_trigger_pct": float(cfg.get("risk", {}).get("breakeven_trigger_pct", 4.5)),
+                "breakeven_floor_pct": float(cfg.get("risk", {}).get("breakeven_floor_pct", 0.6)),
                 "trailing_active": p.trailing_active,
                 "trailing_trigger_pct": cfg.get("risk", {}).get("trailing_trigger_pct", 7.0),
                 "trailing_drop_pct": p.trailing_drop_pct,
@@ -618,7 +640,15 @@ async def get_dashboard_overview(
                 # SQLite에서 시간대가 제거된 검사 시각도 UTC로 명시합니다.
                 "last_stop_check_at": _iso_utc(p.last_stop_check_at),
                 "entry_reason": p.entry_reason,
-                "exit_conditions": f"손절 {p.stop_loss_pct}% / 트레일링 +{cfg.get('risk', {}).get('trailing_trigger_pct', 7.0)}%(-{p.trailing_drop_pct}%) / 최대 {p.max_holding_days or 15}일 / 20일선 이탈",
+                "exit_conditions": (
+                    f"손절 {p.stop_loss_pct}%"
+                    + (
+                        f" / 본절 +{float(cfg.get('risk', {}).get('breakeven_trigger_pct', 4.5))}%→+{float(cfg.get('risk', {}).get('breakeven_floor_pct', 0.6))}%"
+                        if float(cfg.get("risk", {}).get("breakeven_trigger_pct", 4.5)) > 0
+                        else ""
+                    )
+                    + f" / 트레일링 +{cfg.get('risk', {}).get('trailing_trigger_pct', 7.0)}%(-{p.trailing_drop_pct}%) / 최대 {p.max_holding_days or 15}일 / 20일선 이탈"
+                ),
             }
             for p in positions
         ],
